@@ -67,6 +67,7 @@ class SortOrder(StrEnum):
     :param PORTRAIT: Tall and thin to wide and short
     :param DURATION: Video duration longest to shortest
     :param ID: Oldest to newest
+    :param ID_DESC: Newest to oldest
     :param FILESIZE: Largest file size first
     :param MPIXELS: Largest resolution first
     :param RANDOM: Orders posts randomly
@@ -81,6 +82,7 @@ class SortOrder(StrEnum):
     """
 
     ID = "id"
+    ID_DESC = "id_desc"
     RANDOM = "random"
     SCORE = "score"
     SCORE_ASC = "score_asc"

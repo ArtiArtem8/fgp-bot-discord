@@ -1,3 +1,10 @@
+"""App command checks for the bot.
+
+This module provides application-command (slash) checks used by the bot.
+Currently it exposes is_owner_app, an app_commands.check that verifies
+whether the invoking user is the bot owner.
+"""
+
 from collections.abc import Callable
 
 from discord import Interaction, app_commands

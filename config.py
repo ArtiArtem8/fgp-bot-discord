@@ -43,6 +43,9 @@ CATEGORY_MAP: dict[Path, str] = {
 CONVERTED_DIR = DATA_DIR / "converted"
 CONVERTED_DIR.mkdir(parents=True, exist_ok=True)
 
+TEMP_DIR = DATA_DIR / "temp"
+TEMP_DIR.mkdir(parents=True, exist_ok=True)
+
 
 LOGGING_CONFIG: dict[str, object] = {
     "version": 1,

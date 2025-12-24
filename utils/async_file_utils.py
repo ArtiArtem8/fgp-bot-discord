@@ -9,25 +9,25 @@ import aiofiles
 import aiofiles.os as aios
 
 HASH_ALGO = hashlib.sha256
+DEFAULT_CHUNK_SIZE = 65536
 
 logger = logging.getLogger(__name__)
 
 
-async def hash_file(file_path: Path) -> str:
+async def hash_file(file_path: Path, chunk_size: int = DEFAULT_CHUNK_SIZE) -> str:
     """Calculate the hash of the file asynchronously.
 
     Do not use this function too often, as it can be slow.
-    Your disk is your bottleneck.
+    Your disk/OS is your bottleneck.
     The difference in speed of different hashing algorithms is negligible.
 
-    :param file_path: The path to the file to hash.
-    :type file_path: Path
-    :return: Hexadecimal digest of the file's hash.
-    :rtype: str
+    :param Path file_path: The path to the file to hash.
+    :param int chunk_size: Size of chunks to read into memory (default: 64KB).
+    :return str: Hexadecimal digest of the file's hash.
     """
     async with aiofiles.open(file_path, "rb") as f:
         file_hash = HASH_ALGO()
-        while chunk := await f.read():
+        while chunk := await f.read(chunk_size):
             file_hash.update(chunk)
     return file_hash.hexdigest()
 

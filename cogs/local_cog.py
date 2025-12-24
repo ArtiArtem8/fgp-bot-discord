@@ -372,10 +372,6 @@ class LocalCog(commands.Cog):
             )
 
     @app_commands.command(name="m", description="Send a meme")
-    @app_commands.guilds(
-        discord.Object(id=795320383065554954),
-        discord.Object(id=748606123065475134),
-    )
     async def meme(self, interaction: Interaction, *, identifier: str = "") -> None:
         """Send a meme to the channel, either a specific one by identifier or a random.
 
@@ -417,10 +413,6 @@ class LocalCog(commands.Cog):
         )
 
     @app_commands.command(name="f", description="Send a NSFW")
-    @app_commands.guilds(
-        discord.Object(id=795320383065554954),
-        discord.Object(id=748606123065475134),
-    )
     async def private(self, interaction: Interaction, *, identifier: str = "") -> None:
         """Send a private file, either by identifier or a random one, with NSFW checks.
 

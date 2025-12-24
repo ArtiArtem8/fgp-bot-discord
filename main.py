@@ -7,7 +7,7 @@ Responsible for setting up command handlers, extensions, and core bot functional
 import asyncio
 import logging
 import logging.config
-from collections.abc import Coroutine
+from typing import TYPE_CHECKING
 
 from discord import Intents
 from discord.ext import commands
@@ -27,6 +27,9 @@ from core import (
     FileManager,
     MediaAPIClient,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Coroutine
 
 logging.config.dictConfig(LOGGING_CONFIG)
 logger = logging.getLogger("FGPBot")
@@ -106,11 +109,11 @@ class FGPBot(commands.Bot):
                 await self.load_extension(extension)
                 logger.debug("Loaded extension: %s", extension)
             logger.info("Setup complete")
-            # cmds = await self.tree.sync()
-            # logger.info("Synced %d global commands", len(cmds))
-            # logger.debug("Synced commands: %s", cmds)
-        except Exception as e:
-            logger.exception("Error during setup: %s", e)
+            cmds = await self.tree.sync()
+            logger.info("Synced %d global commands", len(cmds))
+            logger.debug("Synced commands: %s", cmds)
+        except Exception:
+            logger.exception("Error during setup")
             await self.cleanup_resources()
             raise
 

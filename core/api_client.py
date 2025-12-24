@@ -25,7 +25,7 @@ type ResponseData = dict[str, Any] | bytes | list[dict[str, Any]]
 type ResponseResult = tuple[int, ResponseData]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ContentParams:
     """Class to hold the parameters for fetching content from the API.
 
@@ -33,6 +33,8 @@ class ContentParams:
     :param Rating | None rating: Content rating filter (default: None)
     :param FileType | None file_type: File type filter (default: None)
     :param SortOrder | None sort_order: Sort order for posts (default: None)
+    :param DateRange | None date_range: Date range filter (default: None)
+    :param int | None max_filesize_mb: Maximum file size in MB (default: None)
     """
 
     tags: list[str] | None = None
@@ -40,6 +42,7 @@ class ContentParams:
     file_type: FileType | None = None
     sort_order: SortOrder | None = None
     date_range: DateRange | None = None
+    max_filesize_mb: int | None = None
 
     def build_tags(self) -> str:
         """Build the combined tag string for API requests.
@@ -57,11 +60,13 @@ class ContentParams:
             tags.append(f"order:{self.sort_order.lower()}")
         if self.date_range:
             tags.append(f"date:{self.date_range.lower()}")
+        if self.max_filesize_mb:
+            tags.append(f"filesize:<={self.max_filesize_mb}MB")
 
         return " ".join(tags).strip()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class APIConfig:
     """Configuration for API client interaction.
 
@@ -289,6 +294,7 @@ class MediaAPIClient:
         category: Category | None = None,
         order: str = "count",
         limit: int = 75,
+        page: int | str | None = None,
     ) -> TagResponse:
         """Fetch tags from the API with the specified parameters.
 
@@ -296,6 +302,7 @@ class MediaAPIClient:
         :param Category | None category: Category filter for tags (default: None)
         :param str order: Order of the tags (default: "count")
         :param int limit: Maximum number of tags to retrieve (default: 75, max: 320)
+        :param int | str | None page: Page number for pagination (default: None)
         :return TagResponse: TagResponse containing the API response
         :raises Exception: If the API request fails or returns an error
         :raises APIError: If the API response is not a dictionary
@@ -310,6 +317,8 @@ class MediaAPIClient:
             params["search[name_matches]"] = search
         if category is not None:
             params["search[category]"] = category
+        if page is not None:
+            params["page"] = page
         data = await self._enqueue_request("tags.json", params)
         if not isinstance(data, (dict, list)):
             msg = "API response is not a dictionary"
