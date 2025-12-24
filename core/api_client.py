@@ -21,8 +21,8 @@ from core.models import ContentResponse, TagResponse
 
 logger = logging.getLogger(__name__)
 
-ResponseData = dict[str, Any] | bytes | list[dict[str, Any]]
-ResponseResult = tuple[int, ResponseData]
+type ResponseData = dict[str, Any] | bytes | list[dict[str, Any]]
+type ResponseResult = tuple[int, ResponseData]
 
 
 @dataclass(frozen=True)
@@ -362,7 +362,7 @@ class MediaAPIClient:
     def _process_response(self, data: ResponseData, status: int) -> ResponseData:
         """Process the API response and handle errors.
 
-        :param Any data: Response data from the API
+        :param ResponseData data: Response data from the API
         :param int status: HTTP status code
         :return ResponseData: Parsed response data
         :raises APIError: If the status code indicates an error

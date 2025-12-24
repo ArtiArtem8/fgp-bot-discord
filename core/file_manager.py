@@ -289,6 +289,7 @@ class FileManager:
         """
         try:
             suffix = record.file_path.suffix.lower()
+            logger.debug("Compressing file: %s", record.file_path)
             if suffix in [".jpg", ".jpeg", ".png", ".gif"]:
                 compressed_path = await compress_image(record.file_path, target_size)
             elif suffix in [".mp4", ".avi", ".mov", ".mkv", ".webm"]:

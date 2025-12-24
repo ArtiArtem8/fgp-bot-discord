@@ -16,6 +16,7 @@ from discord.ext import commands
 from discord.utils import MISSING, format_dt
 
 from config import CATEGORY_MAP, MAX_FILE_SIZE, MEME_DIR, PRIVATE_DIR
+from core import is_owner_app
 from core.models import FileRecord
 from main import FGPBot
 
@@ -24,7 +25,7 @@ logger = logging.getLogger("LocalCog")
 
 MEME = CATEGORY_MAP.get(MEME_DIR, "meme")
 """Category name for memes."""
-PRIVATE = CATEGORY_MAP.get(PRIVATE_DIR, "private")  # private category
+PRIVATE = CATEGORY_MAP.get(PRIVATE_DIR, "private")
 """Category name for private content."""
 
 
@@ -305,7 +306,7 @@ class LocalCog(commands.Cog):
         await view.wait()
 
         if view.choice is None:
-            msg = "⏰ Confirmation timed out"
+            msg = "Confirmation timed out"
             await self.edit(message, content=msg, view=None)
             return
 
@@ -353,23 +354,28 @@ class LocalCog(commands.Cog):
         """
         file = await self._get_random_file(message, guild_id, content_type)
         if not file:
+            logger.error("Failed to get random file")
             return
-        file_path = file[1]
-        if file_path == file[0].file_path:
-            file_hash = file[0].file_hash
-        else:
-            file_hash = file[0].converted_hash or file[0].file_hash
+        file_record, file_path = file
+        file_hash = (
+            file_record.converted_hash or file_record.file_hash
+            if file_path != file_record.file_path
+            else file_record.file_hash
+        )
         # file should already be within limits
-        suffix = file_path.suffix.lower()
-        file_name = f"{file_hash}{suffix}"
-        res = await self.send_file(interaction, message, file_path, file_name)
-        if increment_send_count and res:
+        file_name = f"{file_hash}{file_path.suffix.lower()}"
+        success = await self.send_file(interaction, message, file_path, file_name)
+        if success and increment_send_count:
             await self.bot.file_manager.increment_send_count(
-                file[0].file_hash,
+                file_record.file_hash,
                 guild_id,
             )
 
     @app_commands.command(name="m", description="Send a meme")
+    @app_commands.guilds(
+        discord.Object(id=795320383065554954),
+        discord.Object(id=748606123065475134),
+    )
     async def meme(self, interaction: Interaction, *, identifier: str = "") -> None:
         """Send a meme to the channel, either a specific one by identifier or a random.
 
@@ -411,6 +417,10 @@ class LocalCog(commands.Cog):
         )
 
     @app_commands.command(name="f", description="Send a NSFW")
+    @app_commands.guilds(
+        discord.Object(id=795320383065554954),
+        discord.Object(id=748606123065475134),
+    )
     async def private(self, interaction: Interaction, *, identifier: str = "") -> None:
         """Send a private file, either by identifier or a random one, with NSFW checks.
 
@@ -497,7 +507,7 @@ class LocalCog(commands.Cog):
 
             size = self.human_readable_size(file_record.file_size)
             msg = (
-                f"⚠️ File size ({size}) exceeds the limit!\n"
+                f"File size ({size}) exceeds the limit!\n"
                 f"Would you like to compress before adding?\n"
                 f"This dialog expires {expires_at}"
             )
@@ -508,7 +518,7 @@ class LocalCog(commands.Cog):
             if view.choice is None:
                 await self.edit(
                     message,
-                    content="⏰ Confirmation timed out",
+                    content="Confirmation timed out",
                     view=None,
                 )
                 await self.bot.file_manager.delete_file_record(file_record)
@@ -528,16 +538,16 @@ class LocalCog(commands.Cog):
         try:
             final_record = await self.bot.file_manager.add_file_to_db(file_record)
             if not final_record:
-                await self.edit(message, content="❌ Failed to add file")
+                await self.edit(message, content="Failed to add file")
                 return
-            success_msg = "✅ Successfully added file!\n" + self._record_display(
+            success_msg = "Successfully added file!\n" + self._record_display(
                 final_record,
             )
             await self.edit(message, content=success_msg)
 
         except Exception as e:
             logger.exception("Failed to add file")
-            await interaction.followup.send(f"❌ Failed to add file: {e!s}")
+            await interaction.followup.send(f"Failed to add file: {e!s}")
             await self.bot.file_manager.delete_file_record(file_record)
 
     async def _handle_compression_flow(
@@ -555,12 +565,12 @@ class LocalCog(commands.Cog):
         :param FileRecord file_record: The file record to compress.
         :param bool is_new_file: Whether this is a new file being added.
         """
-        await self.edit(message, content="🔄 Compressing file...", view=None)
+        await self.edit(message, content="Compressing file...", view=None)
 
         try:
             compressed_record = await self.bot.file_manager.compress_file(file_record)
             if not compressed_record:
-                await self.edit(message, content="❌ Compression failed")
+                await self.edit(message, content="Compression failed")
                 if is_new_file:
                     await self.bot.file_manager.delete_file_record(file_record)
                 return
@@ -583,7 +593,7 @@ class LocalCog(commands.Cog):
                     return
 
                 success_msg = (
-                    "✅ Successfully compressed and added file!\n"
+                    "Successfully compressed and added file!\n"
                     + self._record_display(final_record)
                 )
                 await self.edit(message, content=success_msg)
@@ -644,6 +654,7 @@ class LocalCog(commands.Cog):
         return msg
 
     @app_commands.command(name="a", description="Add a file")
+    @is_owner_app()
     async def add_file(
         self,
         interaction: Interaction,
@@ -664,13 +675,13 @@ class LocalCog(commands.Cog):
                 "You are not in the whitelist",
                 ephemeral=True,
             )
-            return None
+            return
         await interaction.response.defer(thinking=True)
         file_record = None
         message = None
         try:
             message = await interaction.followup.send(
-                "⬇️ Downloading file...",
+                "Downloading file...",
                 wait=True,
             )
             file_record = await self.bot.file_manager.download_file(file, category)
@@ -680,35 +691,36 @@ class LocalCog(commands.Cog):
             )
             if db_rec:
                 await interaction.followup.send(
-                    "⚠️ File already exists in database!\n"
-                    + self._record_display(db_rec),
+                    "File already exists in database!\n" + self._record_display(db_rec),
                 )
                 self.bot.file_manager.try_unlink(file_record.file_path)
-                return None
+                return
 
             message = await message.edit(
-                content=f"✅ Downloaded {file.filename}\n"
+                content=f"Downloaded {file.filename}\n"
                 f"Size: {self.human_readable_size(file_record.file_size)}",
             )
 
             await self.add_file_flow(interaction, message, file_record)
 
         except ValueError:
-            fail_msg = f"❌ Invalid category {category}"
+            fail_msg = f"Invalid category {category}"
             if not message:
-                return await interaction.followup.send(fail_msg)
+                await interaction.followup.send(fail_msg)
+                return
             await message.edit(content=fail_msg)
         except Exception as e:
             logger.exception("File add failed")
-            fail_msg = f"❌ Failed to add file: {e!s}"
+            fail_msg = f"Failed to add file: {e!s}"
             if not message:
-                return await interaction.followup.send(fail_msg)
+                await interaction.followup.send(fail_msg)
+                return
             await message.edit(content=fail_msg)
             if file_record is not None:
                 await self.bot.file_manager.delete_file_record(file_record)
 
     @app_commands.command(name="r", description="Remove a file by hash (owner only)")
-    @commands.is_owner()
+    @is_owner_app()
     async def remove_file(
         self,
         interaction: Interaction,
@@ -722,6 +734,13 @@ class LocalCog(commands.Cog):
         :param bool delete_from_disk: Whether to also delete the file from disk.
         """
         self._log_command(interaction)
+
+        if interaction.user.id != self.bot.owner_id:  # TODO: Add whitelist
+            await interaction.response.send_message(
+                "You are not in the whitelist",
+                ephemeral=True,
+            )
+            return
 
         await interaction.response.defer(thinking=True, ephemeral=True)
 
@@ -769,7 +788,7 @@ class LocalCog(commands.Cog):
             )
 
     @app_commands.command(name="i", description="Show database info or file details")
-    @commands.is_owner()
+    @is_owner_app()
     async def info(self, interaction: Interaction, identifier: str) -> None:
         """Show database summary or detailed file information.
 
@@ -845,7 +864,7 @@ class LocalCog(commands.Cog):
         return embed
 
     @app_commands.command(name="u", description="Update file_manager")
-    @commands.is_owner()
+    @is_owner_app()
     async def update(self, interaction: Interaction) -> None:
         """Update the file manager.
 

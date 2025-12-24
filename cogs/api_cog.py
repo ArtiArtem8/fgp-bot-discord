@@ -58,7 +58,7 @@ class ApiCog(commands.Cog):
         rating: Rating | None = None,
         file_type: FileType | None = None,
         sort_order: SortOrder | None = SortOrder.SCORE,
-        date_range: DateRange | None = DateRange.WEEK,
+        date_range: DateRange | None = None,
     ) -> None:
         """Fetch and send a random media post from the API based on search criteria.
 
@@ -67,7 +67,7 @@ class ApiCog(commands.Cog):
         :param Rating | None rating: Content rating filter (default: None)
         :param FileType | None file_type: Media type filter (default: None)
         :param SortOrder | None sort_order: Result ordering method (default: Score)
-        :param DateRange | None date_range: Time range filter (default: Week)
+        :param DateRange | None date_range: Time range filter (default: None)
         """
         if interaction.channel is None or isinstance(
             interaction.channel,
@@ -85,8 +85,8 @@ class ApiCog(commands.Cog):
             await interaction.response.send_message(msg, ephemeral=True)
             return
         if (
-            interaction.user.id != self.bot.owner_id and False
-        ):  # TODO: Add whitelist  # noqa: E501, FIX002, SIM223, TD002, TD003
+            interaction.user.id != self.bot.owner_id and False  # noqa: SIM223
+        ):  # TODO: Add whitelist  # noqa: FIX002, TD002, TD003
             await interaction.response.send_message(
                 "Вы не в белом списке",
                 ephemeral=True,
@@ -102,6 +102,10 @@ class ApiCog(commands.Cog):
         )
         try:
             res = await self.bot.api_client.get_content(content_params=params)
+            if len(res.posts) == 0:
+                emoji = self._get_random_emoji(interaction.guild)
+                await interaction.followup.send(f"No posts found {emoji}")
+                return
             random_res = secrets.choice(res.posts)
             data = await self.bot.api_client.download_file(random_res.file.url)
             file_buffer = io.BytesIO(data)
@@ -152,7 +156,7 @@ class ApiCog(commands.Cog):
             return
         if (
             interaction.user.id != self.bot.owner_id and False
-        ):  # TODO: Add whitelist  # noqa: E501, FIX002, SIM223, TD002, TD003
+        ):  # TODO: Add whitelist  # noqa: FIX002, TD002, TD003
             await interaction.response.send_message(
                 "Вы не в белом списке",
                 ephemeral=True,
