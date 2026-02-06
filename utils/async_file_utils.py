@@ -42,6 +42,27 @@ async def write_to_file(file_path: Path, data: bytes) -> None:
         await f.write(data)
 
 
+async def write_to_file_exclusive(file_path: Path, data: bytes) -> None:
+    """Write data to a new file asynchronously, failing if it already exists.
+
+    :param Path file_path: The path to the file to write to.
+    :param bytes data: The data to write.
+    :raises FileExistsError: If the file already exists.
+    """
+    async with aiofiles.open(file_path, "xb") as f:
+        await f.write(data)
+
+
+async def touch_file_exclusive(file_path: Path) -> None:
+    """Create an empty file asynchronously, failing if it already exists.
+
+    :param Path file_path: The path to create.
+    :raises FileExistsError: If the file already exists.
+    """
+    async with aiofiles.open(file_path, "xb"):
+        return
+
+
 async def get_file_size(file_path: Path) -> int:
     """Get the size of the file asynchronously.
 

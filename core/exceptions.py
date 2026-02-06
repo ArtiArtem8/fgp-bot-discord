@@ -8,7 +8,7 @@ class EnvVarError(Exception):
         """Initialize with the name of the missing or invalid environment variable.
 
         :param var_name: The name of the environment variable that is missing or invalid
-        :type var_name: str:
+        :type var_name: str
         """
         super().__init__(f"Missing required environment variable '{var_name}'.")
         self.var_name = var_name

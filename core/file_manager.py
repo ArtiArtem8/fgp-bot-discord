@@ -9,9 +9,7 @@ and maintain consistency between disk contents and database records.
 import logging
 import random
 import secrets
-import shutil
 from collections import defaultdict
-from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -26,6 +24,9 @@ from utils import (
     get_file_size,
     get_files,
     hash_file,
+    remove_file,
+    touch_file_exclusive,
+    write_to_file_exclusive,
 )
 from utils.compress_utils import compress_image, compress_video
 
@@ -57,6 +58,31 @@ class FileManager:
         """
         self.db = db
 
+    @staticmethod
+    def _build_candidate_path(
+        directory: Path,
+        stem: str,
+        suffix: str,
+        counter: int,
+    ) -> Path:
+        """Build a unique candidate path with optional numeric suffix.
+
+        Counter 1 uses the plain stem, subsequent counters append `_N`.
+        """
+        filename_stem = stem if counter == 1 else f"{stem}_{counter}"
+        return directory / f"{filename_stem}{suffix}"
+
+    @staticmethod
+    def _is_compressed_stem(stem: str) -> bool:
+        """Return True for canonical compressed names.
+
+        Accepts `<stem>_compressed` and `<stem>_compressed_<number>`.
+        """
+        if stem.endswith("_compressed"):
+            return True
+        prefix, marker, tail = stem.rpartition("_compressed_")
+        return bool(prefix and marker and tail.isdigit())
+
     async def load_all_files(self) -> None:
         """Load new unique files from all configured directories into the database.
 
@@ -84,31 +110,31 @@ class FileManager:
 
         :return list[FileRecord]: List of potential new file records
         """
-        return [
-            record
-            for directory, category in CATEGORY_MAP.items()
-            async for record in self._process_directory(directory, category)
-        ]
+        records: list[FileRecord] = []
+        for directory, category in CATEGORY_MAP.items():
+            records.extend(await self._process_directory(directory, category))
+        return records
 
     async def _process_directory(
         self,
         directory: Path,
         category: str,
-    ) -> AsyncGenerator[FileRecord, None]:
-        """Process a directory recursively and yield new file records.
+    ) -> list[FileRecord]:
+        """Process a directory recursively and return new file records.
 
         if a file exists in the database but not on disk, it will be deleted from the db
 
         :param Path directory: Directory path to process
         :param str category: Category of the directory
         :return: New file records for files not in the database
-        :rtype: AsyncGenerator[FileRecord, None]
+        :rtype: list[FileRecord]
         """
         logger.debug("Processing directory: %s (%s)", directory, category)
 
         existing_db_paths = set(await self.db.get_all_filepaths_of_category(category))
         disk_count = await get_count_of_files(directory)
         db_count = await self.db.get_count_of_type(category)
+        new_records: list[FileRecord] = []
 
         if disk_count == db_count:
             logger.warning("Directory %s - file counts match", category)
@@ -120,12 +146,12 @@ class FileManager:
             disk_paths.add(file_path)
             if file_path in existing_db_paths:
                 continue
-            if file_path.name.endswith("_compressed"):
+            if self._is_compressed_stem(file_path.stem):
                 logger.debug("Skipping compressed file: %s", file_path)
                 continue
 
             logger.debug("New file detected: %s", file_path)
-            yield await self._build_file_record(file_path, category)
+            new_records.append(await self._build_file_record(file_path, category))
 
         missing_paths = existing_db_paths - disk_paths
         for path in missing_paths:
@@ -144,6 +170,8 @@ class FileManager:
                 category,
             )
             await self.db.delete_file_record_by_path(path)
+
+        return new_records
 
     def _deduplicate_records(self, records: list[FileRecord]) -> list[FileRecord]:
         """Remove duplicate records based on file hash.
@@ -232,7 +260,7 @@ class FileManager:
                 file_record.file_path,
             )
             return
-        self.try_unlink(file_record.file_path)
+        await self.try_unlink(file_record.file_path)
 
     async def download_file(
         self,
@@ -256,25 +284,27 @@ class FileManager:
             msg = f"Invalid category: {category}"
             raise ValueError(msg)
 
-        filename = attachment.filename
-        dest = target_dir / filename
+        filename = Path(attachment.filename or secrets.token_urlsafe(16)).name
+        if not filename:
+            filename = secrets.token_urlsafe(16)
 
-        # Handle filename conflicts
+        stem = Path(filename).stem or secrets.token_urlsafe(16)
+        suffix = Path(filename).suffix
+
         counter = 1
-        while dest.exists():
-            name_parts = filename.rsplit(".", 1)
-            if not name_parts:
-                name_parts = secrets.token_urlsafe(16)
-            base = name_parts[0]
-            ext = name_parts[1] if len(name_parts) > 1 else ""
-            new_name = f"{base}_{counter}.{ext}" if ext else f"{base}_{counter}"
-            dest = target_dir / new_name
-            counter += 1
-
-        logger.debug("Downloading %s to %s", attachment.filename, dest)
-        await attachment.save(dest)
-
-        return await self._build_file_record(dest, category)
+        while True:
+            dest = self._build_candidate_path(target_dir, stem, suffix, counter)
+            try:
+                logger.debug("Downloading %s to %s", attachment.filename, dest)
+                data = await attachment.read()
+                await write_to_file_exclusive(dest, data)
+            except FileExistsError:
+                counter += 1
+                continue
+            except Exception:
+                await self.try_unlink(dest)
+                raise
+            return await self._build_file_record(dest, category)
 
     async def compress_file(
         self,
@@ -305,16 +335,29 @@ class FileManager:
 
             converted_dir = CONVERTED_DIR / record.category
             converted_dir.mkdir(parents=True, exist_ok=True)
-            final_path = converted_dir / compressed_path.name
+            compressed_stem = f"{record.file_path.stem}_compressed"
+            suffix = compressed_path.suffix
+            counter = 1
 
-            i = 1
-            while final_path.exists():
-                stem = compressed_path.stem
-                ext = compressed_path.suffix
-                final_path = converted_dir / f"{stem}_{i}{ext}"
-                i += 1
+            while True:
+                final_path = self._build_candidate_path(
+                    converted_dir,
+                    compressed_stem,
+                    suffix,
+                    counter,
+                )
+                try:
+                    await touch_file_exclusive(final_path)
+                except FileExistsError:
+                    counter += 1
+                    continue
 
-            shutil.move(str(compressed_path), str(final_path))
+                try:
+                    compressed_path.replace(final_path)
+                except Exception:
+                    await self.try_unlink(final_path)
+                    raise
+                break
 
             return FileRecord(
                 file_path=final_path,
@@ -362,17 +405,16 @@ class FileManager:
         )
         return None
 
-    def try_unlink(self, path: Path) -> None:
+    async def try_unlink(self, path: Path) -> None:
         """Attempt to delete the specified file path, logging any errors.
 
         :param Path path: The file path to delete
         """
         try:
-            if path.exists():
-                path.unlink()
-                logger.debug("Unlinked %s.", path)
-            else:
-                logger.debug("File not found: %s", path)
+            await remove_file(path)
+            logger.debug("Unlinked %s.", path)
+        except FileNotFoundError:
+            logger.debug("File not found: %s", path)
         except Exception:
             logger.exception("Failed to unlink %s.", path)
 
@@ -381,9 +423,9 @@ class FileManager:
 
         :param FileRecord file_record: The file record to delete
         """
-        self.try_unlink(file_record.file_path)
+        await self.try_unlink(file_record.file_path)
         if file_record.converted_path:
-            self.try_unlink(file_record.converted_path)
+            await self.try_unlink(file_record.converted_path)
         await self.db.delete_file_record_by_hash(file_record.file_hash)
 
     async def increment_send_count(self, file_hash: str, guild_id: str) -> None:
@@ -418,12 +460,12 @@ class FileManager:
             return None
 
         file_path = file_record.file_path
-        if not file_path.exists():
+        if not await file_exists(file_path):
             logger.error("File does not exist: %s", file_path)
             return None
 
         converted_path = file_record.converted_path
-        if converted_path and not converted_path.exists():
+        if converted_path and not await file_exists(converted_path):
             logger.error("Converted file does not exist: %s", converted_path)
             return None
 
@@ -431,7 +473,7 @@ class FileManager:
         if existing_record:
             logger.info("File already exists in database: %s", file_path)
             if existing_record.file_path != file_path:
-                self.try_unlink(file_path)
+                await self.try_unlink(file_path)
             return existing_record
 
         # Insert into database

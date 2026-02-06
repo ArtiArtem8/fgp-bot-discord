@@ -32,6 +32,7 @@ filterwarnings = ["ignore::DeprecationWarning:discord.player"]
 
 [dependency-groups]
 dev = [
+    "basedpyright>=1.37.4",
     "pytest>=8.3.5",
     "pytest-asyncio>=0.26.0",
     "pytest-benchmark>=5.1.0",
@@ -49,6 +50,7 @@ target-version = "py312"
 select = ["ALL"]
 fixable = ["ALL"]
 dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
+allowed-confusables = ["×"]
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["E402"]
@@ -61,3 +63,13 @@ skip-magic-trailing-comma = false
 line-ending = "auto"
 docstring-code-format = true
 docstring-code-line-length = "dynamic"
+
+[tool.basedpyright]
+pythonVersion = "3.12"
+
+include = ["main.py", "config.py", "cogs", "core", "utils", "tests"]
+exclude = ["data", "docs", "htmlcov", ".venv", "**/__pycache__"]
+
+typeCheckingMode = "standard"
+strict = ["core", "utils"]
+reportUnusedCallResult = false

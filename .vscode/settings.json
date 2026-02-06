@@ -3,14 +3,6 @@
     "workbench.colorCustomizations": {
         "titleBar.activeBackground": "#ae00ff"
     },
-    "python.analysis.autoSearchPaths": true,
-    "python.analysis.useLibraryCodeForTypes": true,
-    "python.analysis.typeCheckingMode": "strict",
-    "python.analysis.diagnosticMode": "workspace",
-    "python.analysis.exclude": [
-        "**/.venv/*",
-        "**/Lib/**",
-    ],
     "ruff.lint.enable": true,
     "explorer.fileNesting.enabled": true,
     "explorer.fileNesting.patterns": {
@@ -42,5 +34,8 @@
         "mpixels",
         "tagcount",
         "terminalreporter"
-    ]
+    ],
+    "python.analysis.typeCheckingMode": "off",
+    "python.languageServer": "Pylance",
+    "basedpyright.disableLanguageServices": true
 }

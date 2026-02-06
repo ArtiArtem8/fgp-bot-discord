@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 type ResponseData = dict[str, Any] | bytes | list[dict[str, Any]]
 type ResponseResult = tuple[int, ResponseData]
+type QueueRequest = tuple[str, dict[str, Any], asyncio.Future[ResponseResult]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,9 +171,7 @@ class MediaAPIClient:
         :param APIConfig config: Configuration object with API credentials and settings
         """
         self.config = config
-        self.queue: asyncio.Queue[
-            tuple[str, dict[str, Any], asyncio.Future[ResponseResult]]
-        ] = asyncio.Queue()
+        self.queue: asyncio.Queue[QueueRequest] = asyncio.Queue()
         self.limiter = AsyncLimiter(1, 3)
         self.semaphore = asyncio.Semaphore(self.config.max_workers)
         self.session = aiohttp.ClientSession(
@@ -205,26 +204,47 @@ class MediaAPIClient:
         rate limits and concurrency constraints.
         """
         while True:
-            future = None
-            url = None
+            request: QueueRequest | None = None
             try:
-                async with self.semaphore:
-                    url, params, future = await self.queue.get()
-                    try:
-                        async with self.limiter:
-                            await self._process_request(url, params, future)
-                    except Exception as e:
-                        logger.exception("Worker error on %s.", url)
-                        if future and not future.done():
-                            future.set_exception(e)
-                    else:
-                        self.queue.task_done()
+                request = await self.queue.get()
+                await self._execute_request(request)
             except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.exception("Worker error on %s.", url)
-                if future and not future.done():
-                    future.set_exception(e)
+                self._handle_worker_cancellation(request)
+                raise
+            except Exception as error:  # noqa: BLE001
+                self._handle_worker_error(request, error)
+            finally:
+                if request is not None:
+                    self.queue.task_done()
+
+    async def _execute_request(self, request: QueueRequest) -> None:
+        """Process a queued request while respecting worker and rate limits."""
+        url, params, future = request
+        async with self.semaphore, self.limiter:
+            await self._process_request(url, params, future)
+
+    def _handle_worker_cancellation(self, request: QueueRequest | None) -> None:
+        """Clean up a request when the worker is cancelled."""
+        if request is None:
+            return
+        url, _, future = request
+        logger.debug("Worker cancelled while processing %s.", url)
+        if not future.done():
+            future.cancel()
+
+    def _handle_worker_error(
+        self,
+        request: QueueRequest | None,
+        error: Exception,
+    ) -> None:
+        """Log worker errors and propagate them to the waiting future."""
+        url = request[0] if request else None
+        logger.exception("Worker error on %s.", url)
+        if request is None:
+            return
+        future = request[2]
+        if not future.done():
+            future.set_exception(error)
 
     async def _process_request(
         self,

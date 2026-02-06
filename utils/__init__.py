@@ -7,6 +7,8 @@ from .async_file_utils import (
     get_files,
     hash_file,
     remove_file,
+    touch_file_exclusive,
+    write_to_file_exclusive,
 )
 
 __all__ = [
@@ -16,4 +18,6 @@ __all__ = [
     "get_files",
     "hash_file",
     "remove_file",
+    "touch_file_exclusive",
+    "write_to_file_exclusive",
 ]
