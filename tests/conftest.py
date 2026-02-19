@@ -8,8 +8,9 @@ import pytest
 import pytest_asyncio
 from _pytest.config import Config
 from _pytest.terminal import TerminalReporter
-from core.database import FileDatabase
+from core.db import Database
 from core.models import FileRecord
+from core.repositories import FileRepository
 
 
 @pytest_asyncio.fixture(scope="function")
@@ -19,12 +20,14 @@ async def test_db_path(tmp_path: Path) -> Path:
 
 
 @pytest_asyncio.fixture(scope="function")
-async def database(test_db_path: Path) -> AsyncGenerator[FileDatabase, Any]:
-    """Provide a connected database instance."""
-    db = FileDatabase(test_db_path)
+async def database(test_db_path: Path) -> AsyncGenerator[FileRepository, Any]:
+    """Provide a connected file repository instance."""
+    db = Database(test_db_path)
     await db.connect()
-    yield db
-    await db.close()
+    try:
+        yield FileRepository(db)
+    finally:
+        await db.close()
 
 
 @pytest_asyncio.fixture(scope="function")

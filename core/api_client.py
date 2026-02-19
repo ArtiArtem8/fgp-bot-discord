@@ -15,9 +15,9 @@ from typing import Any, Self
 import aiohttp
 from aiolimiter import AsyncLimiter
 
-from core.enums import Category, DateRange, FileType, Rating, SortOrder
 from core.exceptions import APIError, EnvVarError
 from core.models import ContentResponse, TagResponse
+from core.models.enums import Category, DateRange, FileType, Rating, SortOrder
 
 logger = logging.getLogger(__name__)
 

@@ -22,8 +22,8 @@ from core.discord_interaction_utils import (
     get_random_static_emoji,
     log_command_invocation,
 )
-from core.local_delivery_service import IdentifierViewFactories, LocalDeliveryService
 from core.models import FileRecord
+from core.services.delivery_service import IdentifierViewFactories, LocalDeliveryService
 from main import FGPBot
 
 logger = logging.getLogger("LocalCog")

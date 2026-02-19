@@ -16,8 +16,8 @@ from pathlib import Path
 import discord
 
 from config import CATEGORY_MAP, CONVERTED_DIR, MAX_FILE_SIZE
-from core.database import FileDatabase
 from core.models import FileRecord
+from core.repositories import FileRepository
 from utils import (
     file_exists,
     get_count_of_files,
@@ -45,10 +45,10 @@ class FileManager:
 
     """
 
-    def __init__(self, db: FileDatabase) -> None:
+    def __init__(self, db: FileRepository) -> None:
         """Initialize the FileManager with a database connection.
 
-        :param FileDatabase db: Configured FileDatabase connection.
+        :param FileRepository db: Configured repository instance.
                   The manager will use this connection for all database operations.
 
         .. note::

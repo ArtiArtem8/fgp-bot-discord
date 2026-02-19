@@ -22,9 +22,10 @@ from config import (
 from core import (
     APIConfig,
     BotNotInitializedError,
+    Database,
     EnvVarError,
-    FileDatabase,
     FileManager,
+    FileRepository,
     MediaAPIClient,
 )
 
@@ -42,23 +43,37 @@ class FGPBot(commands.Bot):
 
     def __init__(self) -> None:
         """Initialize the bot instance with configured settings and file manager."""
-        self._db: FileDatabase | None = None
+        self._db: Database | None = None
+        self._file_repo: FileRepository | None = None
         self._file_manager: FileManager | None = None
         self._api_client: MediaAPIClient | None = None
         super().__init__(command_prefix=DISCORD_BOT_PREFIX, intents=intents)
 
     @property
-    def db(self) -> FileDatabase:
+    def db(self) -> Database:
         """Get database instance.
 
         :return: Initialized database instance.
-        :rtype: FileDatabase
+        :rtype: Database
         :raises BotNotInitializedError: If accessed before initialization.
         """
         if self._db is None:
             msg = "Database"
             raise BotNotInitializedError(msg)
         return self._db
+
+    @property
+    def file_repo(self) -> FileRepository:
+        """Get file repository instance.
+
+        :return: Initialized repository instance.
+        :rtype: FileRepository
+        :raises BotNotInitializedError: If accessed before initialization.
+        """
+        if self._file_repo is None:
+            msg = "FileRepository"
+            raise BotNotInitializedError(msg)
+        return self._file_repo
 
     @property
     def file_manager(self) -> FileManager:
@@ -94,10 +109,11 @@ class FGPBot(commands.Bot):
             config = APIConfig.from_env()
             self._api_client = MediaAPIClient(config)
 
-            self._db = FileDatabase(DATABASE_FILE)
+            self._db = Database(DATABASE_FILE)
             await self._db.connect()
 
-            self._file_manager = FileManager(self.db)
+            self._file_repo = FileRepository(self.db)
+            self._file_manager = FileManager(self.file_repo)
 
             extensions = [
                 "cogs.local_cog",

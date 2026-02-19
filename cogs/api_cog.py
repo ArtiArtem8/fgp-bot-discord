@@ -18,8 +18,8 @@ from core.discord_interaction_utils import (
     get_random_static_emoji,
     log_command_invocation,
 )
-from core.enums import Category, DateRange, FileType, Rating, SortOrder
 from core.exceptions import FileTooLargeError
+from core.models.enums import Category, DateRange, FileType, Rating, SortOrder
 from main import FGPBot
 
 logger = logging.getLogger(__name__)

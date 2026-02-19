@@ -4,8 +4,8 @@ from datetime import UTC, datetime
 import logging
 from pathlib import Path
 
-from core.local_delivery_service import LocalDeliveryService
 from core.models import FileRecord
+from core.services.delivery_service import LocalDeliveryService
 
 
 def _dummy_emoji_provider(guild: object | None) -> str:  # noqa: ARG001

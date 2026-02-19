@@ -7,12 +7,20 @@ from typing import Any, Awaitable, Callable
 import aiosqlite
 import pytest
 
-from core.database import FileDatabase, FileRecord
+from core.db import Database
+from core.models import FileRecord
+from core.repositories import FileRepository
 from tests.conftest import BenchmarkResult
 
 
+def _build_repo(database_file: Path) -> tuple[Database, FileRepository]:
+    """Create paired database/repository objects for direct lifecycle tests."""
+    db = Database(database_file)
+    return db, FileRepository(db)
+
+
 class TestDatabaseBasics:
-    async def test_create_tables(self, database: FileDatabase):
+    async def test_create_tables(self, database: FileRepository):
         # Verify table creation
         async with database.conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'",
@@ -31,7 +39,7 @@ class TestDatabaseBasics:
     async def test_database_connection_lifecycle(self, tmp_path: Path):
         """Test proper connection opening and closing."""
         db_path = tmp_path / "lifecycle_test.db"
-        db = FileDatabase(db_path)
+        db, _repo = _build_repo(db_path)
         
         with pytest.raises(RuntimeError, match="not connected"):
             _ = db.conn
@@ -47,7 +55,7 @@ class TestDatabaseBasics:
     async def test_multiple_connect_calls(self, tmp_path: Path):
         """Test that multiple connect() calls raise an error."""
         db_path = tmp_path / "multi_connect.db"
-        db = FileDatabase(db_path)
+        db, _repo = _build_repo(db_path)
         
         await db.connect()
         
@@ -62,7 +70,7 @@ class TestInsertOperations:
 
     async def test_insert_and_retrieve_file(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         record = sample_file_record
@@ -78,7 +86,7 @@ class TestInsertOperations:
 
     async def test_duplicate_hash_insertion(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         record = sample_file_record
@@ -89,7 +97,7 @@ class TestInsertOperations:
 
     async def test_batch_insert(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test bulk insert performance."""
@@ -106,14 +114,14 @@ class TestInsertOperations:
         assert await database.get_file_record_by_hash("hash_0500") is not None
         assert await database.get_file_record_by_hash("hash_0999") is not None
 
-    async def test_batch_insert_empty_list(self, database: FileDatabase):
+    async def test_batch_insert_empty_list(self, database: FileRepository):
         """Test that empty batch insert doesn't fail."""
         await database.insert_file_records([])
         assert await database.get_all_file_hashes() == ()
 
     async def test_insert_with_converted_fields(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test inserting record with pre-filled converted fields."""
@@ -133,14 +141,14 @@ class TestInsertOperations:
 class TestQueryOperations:
     """Test various query operations."""
 
-    async def test_get_nonexistent_file(self, database: FileDatabase):
+    async def test_get_nonexistent_file(self, database: FileRepository):
         """Test retrieval of non-existent hash."""
         result = await database.get_file_record_by_hash("nonexistent_hash")
         assert result is None
 
     async def test_get_by_converted_hash(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test that get_file_record_by_hash finds by converted_hash too."""
@@ -164,7 +172,7 @@ class TestQueryOperations:
 
     async def test_get_file_record_by_path(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test retrieval by exact file path."""
@@ -179,7 +187,7 @@ class TestQueryOperations:
 
     async def test_get_file_records_by_filename(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test LIKE query on filename."""
@@ -202,7 +210,7 @@ class TestQueryOperations:
 
     async def test_get_count_of_type(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test category counting."""
@@ -221,7 +229,7 @@ class TestQueryOperations:
 
     async def test_get_files_larger_than(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test size-based filtering."""
@@ -241,7 +249,7 @@ class TestQueryOperations:
 
     async def test_get_unsent_files(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test unsent file filtering by guild."""
@@ -267,7 +275,7 @@ class TestQueryOperations:
 
     async def test_get_all_file_hashes(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test retrieving all hashes."""
@@ -287,7 +295,7 @@ class TestQueryOperations:
 
     async def test_get_all_filepaths_of_category(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test retrieving paths by category."""
@@ -311,7 +319,7 @@ class TestUpdateOperations:
 
     async def test_increment_send_count(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test send count incrementing."""
@@ -321,18 +329,37 @@ class TestUpdateOperations:
 
         updated = await database.increment_send_count(record.file_hash, guild_id)
         assert updated is not None
-        assert guild_id in updated.guild_usage
-        assert updated.guild_usage[guild_id].send_count == 1
-        assert updated.guild_usage[guild_id].last_sent is not None
+        async with database.conn.execute(
+            """
+            SELECT send_count, last_sent
+            FROM guild_file_usage
+            WHERE file_hash = ? AND guild_id = ?
+            """,
+            (record.file_hash, guild_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        assert row is not None
+        assert row[0] == 1
+        assert row[1] is not None
 
         for expected_count in range(2, 6):
             updated = await database.increment_send_count(record.file_hash, guild_id)
             assert updated is not None
-            assert updated.guild_usage[guild_id].send_count == expected_count
+            async with database.conn.execute(
+                """
+                SELECT send_count
+                FROM guild_file_usage
+                WHERE file_hash = ? AND guild_id = ?
+                """,
+                (record.file_hash, guild_id),
+            ) as cursor:
+                row = await cursor.fetchone()
+            assert row is not None
+            assert row[0] == expected_count
 
     async def test_increment_multiple_guilds(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test incrementing for different guilds."""
@@ -343,19 +370,28 @@ class TestUpdateOperations:
         await database.increment_send_count(record.file_hash, "guild_1")
         await database.increment_send_count(record.file_hash, "guild_2")
 
-        result = await database.get_file_record_by_hash(record.file_hash)
-        assert result is not None
-        assert result.guild_usage["guild_1"].send_count == 2
-        assert result.guild_usage["guild_2"].send_count == 1
+        async with database.conn.execute(
+            """
+            SELECT guild_id, send_count
+            FROM guild_file_usage
+            WHERE file_hash = ?
+            """,
+            (record.file_hash,),
+        ) as cursor:
+            rows = await cursor.fetchall()
 
-    async def test_increment_nonexistent_file(self, database: FileDatabase):
+        usage = {row[0]: row[1] for row in rows}
+        assert usage["guild_1"] == 2
+        assert usage["guild_2"] == 1
+
+    async def test_increment_nonexistent_file(self, database: FileRepository):
         """Test incrementing count for non-existent file."""
         result = await database.increment_send_count("nonexistent_hash", "guild_1")
         assert result is None
 
     async def test_update_converted_file(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test updating conversion metadata."""
@@ -377,7 +413,7 @@ class TestUpdateOperations:
         assert updated.converted_hash == converted_hash
         assert updated.converted_size == converted_size
 
-    async def test_update_converted_nonexistent(self, database: FileDatabase):
+    async def test_update_converted_nonexistent(self, database: FileRepository):
         """Test updating conversion for non-existent file."""
         result = await database.update_converted_file(
             "nonexistent",
@@ -389,7 +425,7 @@ class TestUpdateOperations:
 
     async def test_clear_conversion(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test clearing conversion metadata."""
@@ -413,7 +449,7 @@ class TestUpdateOperations:
         assert cleared.converted_hash is None
         assert cleared.converted_size is None
 
-    async def test_clear_conversion_nonexistent(self, database: FileDatabase):
+    async def test_clear_conversion_nonexistent(self, database: FileRepository):
         """Test clearing conversion for non-existent file."""
         result = await database.clear_conversion("nonexistent")
         assert result is None
@@ -423,7 +459,7 @@ class TestDeleteOperations:
 
     async def test_delete_file_record_by_hash(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test deletion by hash."""
@@ -437,14 +473,14 @@ class TestDeleteOperations:
 
         assert await database.get_file_record_by_hash(record.file_hash) is None
 
-    async def test_delete_nonexistent_by_hash(self, database: FileDatabase):
+    async def test_delete_nonexistent_by_hash(self, database: FileRepository):
         """Test deleting non-existent record by hash."""
         deleted = await database.delete_file_record_by_hash("nonexistent")
         assert deleted is False
 
     async def test_delete_file_record_by_path(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test deletion by path."""
@@ -456,7 +492,7 @@ class TestDeleteOperations:
 
         assert await database.get_file_record_by_path(record.file_path) is None
 
-    async def test_delete_nonexistent_by_path(self, database: FileDatabase):
+    async def test_delete_nonexistent_by_path(self, database: FileRepository):
         """Test deleting non-existent record by path."""
         deleted = await database.delete_file_record_by_path(Path("nonexistent.png"))
         assert deleted is False
@@ -466,7 +502,7 @@ class TestConcurrencyAndTransactions:
 
     async def test_concurrent_updates(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test concurrent increment operations."""
@@ -484,16 +520,25 @@ class TestConcurrencyAndTransactions:
             increment_counter(),
             increment_counter(),
             increment_counter(),
+            return_exceptions=False,
         )
 
-        final = await database.get_file_record_by_hash(record.file_hash)
-        assert final is not None
-        assert final.guild_usage[guild_id].send_count == 5
+        async with database.conn.execute(
+            """
+            SELECT send_count
+            FROM guild_file_usage
+            WHERE file_hash = ? AND guild_id = ?
+            """,
+            (record.file_hash, guild_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        assert row is not None
+        assert row[0] == 5
 
     async def test_transaction_rollback(self, tmp_path: Path):
         """Test that failed transactions rollback properly."""
         db_path = tmp_path / "rollback_test.db"
-        db = FileDatabase(db_path)
+        db, repo = _build_repo(db_path)
         await db.connect()
 
         try:
@@ -504,11 +549,11 @@ class TestConcurrencyAndTransactions:
                 category="test",
                 created_at=datetime.now(UTC),
             )
-            await db.insert_file_record(record)
-            assert await db.get_file_record_by_hash("d" * 64) is not None
+            await repo.insert_file_record(record)
+            assert await repo.get_file_record_by_hash("d" * 64) is not None
 
             with pytest.raises(OverflowError):
-                await db.insert_file_record(
+                await repo.insert_file_record(
                     FileRecord(
                         file_path=Path("rollback_test/fail.png"),
                         file_hash="e" * 64,
@@ -518,10 +563,10 @@ class TestConcurrencyAndTransactions:
                     ),
                 )
 
-            result = await db.get_file_record_by_hash("e" * 64)
+            result = await repo.get_file_record_by_hash("e" * 64)
             assert result is None, "Rollback failed to prevent commit"
 
-            existing = await db.get_file_record_by_hash("d" * 64)
+            existing = await repo.get_file_record_by_hash("d" * 64)
             assert existing is not None, "Original record should persist"
         finally:
             await db.close()
@@ -529,7 +574,7 @@ class TestConcurrencyAndTransactions:
 class TestDataValidation:
     """Test data validation and edge cases."""
 
-    async def test_timezone_handling(self, database: FileDatabase):
+    async def test_timezone_handling(self, database: FileRepository):
         """Test TZ-aware datetime storage."""
         tz_aware_dt = datetime.now(UTC)
         record = FileRecord(
@@ -545,7 +590,7 @@ class TestDataValidation:
         assert retrieved is not None
         assert retrieved.created_at.tzinfo is not None
 
-    async def test_path_normalization(self, database: FileDatabase):
+    async def test_path_normalization(self, database: FileRepository):
         """Test that paths are stored consistently."""
         # Test relative path
         rel_path = Path("files/test.png")
@@ -562,7 +607,7 @@ class TestDataValidation:
         assert retrieved is not None
         assert retrieved.file_path == rel_path
 
-    async def test_missing_required_field(self, database: FileDatabase):
+    async def test_missing_required_field(self, database: FileRepository):
         """Test database-level NOT NULL constraints."""
         with pytest.raises(sqlite3.IntegrityError):
             await database.conn.execute(
@@ -573,7 +618,7 @@ class TestDataValidation:
 
     async def test_large_guild_usage_json(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test handling many guild entries."""
@@ -584,16 +629,46 @@ class TestDataValidation:
         for i in range(100):
             await database.increment_send_count(record.file_hash, f"guild_{i}")
 
-        retrieved = await database.get_file_record_by_hash(record.file_hash)
-        assert retrieved is not None
-        assert len(retrieved.guild_usage) == 100
-        assert retrieved.guild_usage["guild_0"].send_count == 1
-        assert retrieved.guild_usage["guild_99"].send_count == 1
+        async with database.conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM guild_file_usage
+            WHERE file_hash = ?
+            """,
+            (record.file_hash,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        assert row is not None
+        assert row[0] == 100
+
+        async with database.conn.execute(
+            """
+            SELECT send_count
+            FROM guild_file_usage
+            WHERE file_hash = ? AND guild_id = ?
+            """,
+            (record.file_hash, "guild_0"),
+        ) as cursor:
+            guild_0 = await cursor.fetchone()
+        assert guild_0 is not None
+        assert guild_0[0] == 1
+
+        async with database.conn.execute(
+            """
+            SELECT send_count
+            FROM guild_file_usage
+            WHERE file_hash = ? AND guild_id = ?
+            """,
+            (record.file_hash, "guild_99"),
+        ) as cursor:
+            guild_99 = await cursor.fetchone()
+        assert guild_99 is not None
+        assert guild_99[0] == 1
 
 class TestEdgeCases:
     """Test edge cases and boundary conditions."""
 
-    async def test_empty_category_string(self, database: FileDatabase):
+    async def test_empty_category_string(self, database: FileRepository):
         """Test handling of empty category."""
         record = FileRecord(
             file_path=Path("test.png"),
@@ -608,7 +683,7 @@ class TestEdgeCases:
         assert retrieved is not None
         assert retrieved.category == ""
 
-    async def test_unicode_file_paths(self, database: FileDatabase):
+    async def test_unicode_file_paths(self, database: FileRepository):
         """Test handling of Unicode characters in paths."""
         unicode_path = Path("файлы/测试/🎉emoji.png")
         record = FileRecord(
@@ -624,7 +699,7 @@ class TestEdgeCases:
         assert retrieved is not None
         assert retrieved.file_path == unicode_path
 
-    async def test_very_long_hash(self, database: FileDatabase):
+    async def test_very_long_hash(self, database: FileRepository):
         """Test handling of maximum length hash."""
         long_hash = "a" * 64  # SHA-256 is exactly 64 hex chars
         record = FileRecord(
@@ -639,7 +714,7 @@ class TestEdgeCases:
         retrieved = await database.get_file_record_by_hash(long_hash)
         assert retrieved is not None
 
-    async def test_zero_file_size(self, database: FileDatabase):
+    async def test_zero_file_size(self, database: FileRepository):
         """Test handling of zero-byte files."""
         record = FileRecord(
             file_path=Path("empty.txt"),
@@ -660,7 +735,7 @@ class TestPerformance:
     @pytest.mark.benchmark
     async def test_bulk_insert_performance(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
         async_benchmark: Callable[..., Awaitable[BenchmarkResult]],
     ):
@@ -700,7 +775,7 @@ class TestPerformance:
     @pytest.mark.benchmark
     async def test_single_insert_performance(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
         async_benchmark: Callable[..., Awaitable[BenchmarkResult]],
     ):
@@ -732,7 +807,7 @@ class TestPerformance:
     @pytest.mark.benchmark
     async def test_hash_lookup_performance(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
         async_benchmark: Callable[..., Awaitable[BenchmarkResult]],
     ):
@@ -759,7 +834,7 @@ class TestPerformance:
     @pytest.mark.benchmark
     async def test_category_query_performance(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
         async_benchmark: Callable[..., Awaitable[BenchmarkResult]],
     ):
@@ -789,7 +864,7 @@ class TestPerformance:
     @pytest.mark.benchmark
     async def test_unsent_files_query_performance(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
         async_benchmark: Callable[..., Awaitable[BenchmarkResult]],
     ):
@@ -818,7 +893,7 @@ class TestPerformance:
     @pytest.mark.benchmark
     async def test_update_performance(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
         async_benchmark: Callable[..., Awaitable[BenchmarkResult]],
     ):
@@ -851,7 +926,7 @@ class TestPerformance:
     @pytest.mark.slow
     async def test_concurrent_operations_performance(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
         async_benchmark: Callable[..., Awaitable[BenchmarkResult]],
     ):
@@ -886,6 +961,7 @@ class TestPerformance:
                 read_op(),
                 read_op(),
                 write_op(),
+                return_exceptions=False,
             )
             iteration += 1
         
@@ -926,7 +1002,7 @@ class TestPerformance:
 class TestIndexEffectiveness:
     """Test that database indexes are being used effectively."""
 
-    async def test_file_hash_index_usage(self, database: FileDatabase):
+    async def test_file_hash_index_usage(self, database: FileRepository):
         """Verify file_hash index is used in queries."""
         # Get query plan
         async with database.conn.execute(
@@ -943,7 +1019,7 @@ class TestIndexEffectiveness:
             or "index" in plan_str
         ), f"Query plan doesn't appear to use index: {plan_str}"
 
-    async def test_category_index_usage(self, database: FileDatabase):
+    async def test_category_index_usage(self, database: FileRepository):
         """Verify category index is used in queries."""
         async with database.conn.execute(
             "EXPLAIN QUERY PLAN SELECT * FROM file_tracking WHERE category = ?",
@@ -961,7 +1037,7 @@ class TestIndexEffectiveness:
 
     async def test_query_without_index_comparison(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Compare query plans for indexed vs non-indexed columns."""
@@ -1001,7 +1077,7 @@ class TestIndexEffectiveness:
 class TestDataIntegrity:
     """Test database constraints and data integrity."""
 
-    async def test_foreign_key_constraints(self, database: FileDatabase):
+    async def test_foreign_key_constraints(self, database: FileRepository):
         """Verify foreign key constraints are enabled."""
         # Check if foreign keys are enabled
         async with database.conn.execute("PRAGMA foreign_keys") as cursor:
@@ -1011,7 +1087,7 @@ class TestDataIntegrity:
 
     async def test_unique_constraint_on_hash(
         self,
-        database: FileDatabase,
+        database: FileRepository,
         sample_file_record: FileRecord,
     ):
         """Test UNIQUE constraint on file_hash."""
@@ -1022,7 +1098,7 @@ class TestDataIntegrity:
         with pytest.raises(aiosqlite.IntegrityError, match="UNIQUE"):
             await database.insert_file_record(duplicate)
 
-    async def test_not_null_constraints(self, database: FileDatabase):
+    async def test_not_null_constraints(self, database: FileRepository):
         """Test that NOT NULL constraints are enforced."""
         test_cases: list[tuple[str, tuple[Any, ...], str]] = [
             (
@@ -1069,7 +1145,7 @@ class TestDataIntegrity:
                 created_at=datetime.now(UTC),
             )
 
-    async def test_integer_overflow_handling(self, database: FileDatabase):
+    async def test_integer_overflow_handling(self, database: FileRepository):
         """Test handling of integer overflow (SQLite INTEGER is 8 bytes)."""
         # SQLite INTEGER can hold values up to 2^63 - 1
         max_safe_int = 2**63 - 1

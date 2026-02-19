@@ -9,7 +9,7 @@ import discord
 from discord import Interaction
 from discord.utils import escape_markdown
 
-from core.enums import Category
+from core.models.enums import Category
 
 if TYPE_CHECKING:
     from core.models import Tag, TagResponse

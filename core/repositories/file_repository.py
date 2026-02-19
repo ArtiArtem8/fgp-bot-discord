@@ -1,97 +1,35 @@
-"""Database class for storing and retrieving file records."""
+"""Repository for file metadata persistence backed by shared Database."""
+
+from __future__ import annotations
 
 import logging
 from pathlib import Path
-from types import TracebackType
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 
 from core.models import FileRecord
 
-logger = logging.getLogger("FileDatabase")
+if TYPE_CHECKING:
+    from core.db import Database
+
+logger = logging.getLogger("FileRepository")
 
 
-class FileDatabase:
-    """Database class for storing and retrieving file records."""
+class FileRepository:
+    """Repository for file tracking and guild usage counters."""
 
-    def __init__(self, db_path: Path) -> None:
-        """Initialize the FileDatabase with the specified DB path."""
-        self.db_path = db_path
-        self._conn: aiosqlite.Connection | None = None
+    def __init__(self, database: Database) -> None:
+        """Bind repository to initialized database infrastructure.
 
-    async def __aenter__(self) -> Self:
-        """Async context manager entry."""
-        await self.connect()
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        """Async context manager exit."""
-        await self.close()
-
-    async def connect(self) -> None:
-        """Establish database connection and initialize schema.
-
-        :raises RuntimeError: If already connected. Call close() first.
+        :param Database database: Shared database manager.
         """
-        if self._conn is not None:
-            msg = "Database already connected. Call close() before reconnecting."
-            raise RuntimeError(
-                msg,
-            )
-
-        logger.debug("Connecting to database: %s", self.db_path)
-        self._conn = await aiosqlite.connect(self.db_path)
-        self._conn.row_factory = aiosqlite.Row
-        await self._create_tables()
-
-    async def close(self) -> None:
-        """Close the database connection."""
-        if hasattr(self, "conn") and self.conn:
-            await self.conn.close()
-            self._conn = None
-            logger.debug("Database connection closed")
+        self.database = database
 
     @property
     def conn(self) -> aiosqlite.Connection:
-        """Get active connection, raising error if not connected."""
-        if self._conn is None:
-            msg = "Database not connected. Call connect() first."
-            raise RuntimeError(msg)
-        return self._conn
-
-    async def _create_tables(self) -> None:
-        """Initialize database schema with tables and indexes."""
-        await self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS file_tracking (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                file_hash TEXT(64) NOT NULL UNIQUE,
-                file_path TEXT NOT NULL,
-                file_size INTEGER NOT NULL,
-                converted_path TEXT,
-                converted_hash TEXT(64),
-                converted_size INTEGER,
-                category TEXT NOT NULL,
-                guild_usage TEXT DEFAULT "{}",
-                created_at DATETIME NOT NULL
-            )
-        """)
-        await self.conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_file_hash ON file_tracking (file_hash)
-        """)
-        await self.conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_category ON file_tracking (category)
-        """)
-        await self.conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_guild_usage
-            ON file_tracking (json_extract(guild_usage, '$'))
-        """)
-        await self.conn.commit()
+        """Expose active connection for read operations and diagnostics."""
+        return self.database.conn
 
     async def insert_file_record(self, file_record: FileRecord) -> None:
         """Insert a new file record into the file_tracking table.
@@ -108,16 +46,29 @@ class FileDatabase:
         """
         sql = """
             INSERT INTO file_tracking (
-                file_hash, file_path, file_size, converted_path,
-                converted_hash, converted_size, category, guild_usage, created_at
+                file_hash,
+                file_path,
+                file_size,
+                converted_path,
+                converted_hash,
+                converted_size,
+                category,
+                created_at
             )
-            VALUES (:file_hash, :file_path, :file_size, :converted_path,
-                :converted_hash, :converted_size, :category, :guild_usage, :created_at)
+            VALUES (
+                :file_hash,
+                :file_path,
+                :file_size,
+                :converted_path,
+                :converted_hash,
+                :converted_size,
+                :category,
+                :created_at
+            )
         """
-        values = file_record.model_dump(mode="json")
-        async with self.conn.cursor() as cursor:
-            await cursor.execute(sql, values)
-            await self.conn.commit()
+        values = self._serialize_insert_record(file_record)
+        async with self.database.transaction_write("insert_file_record") as conn:
+            await conn.execute(sql, values)
 
     async def insert_file_records(self, file_records: list[FileRecord]) -> None:
         """Insert multiple file records into the file_tracking table.
@@ -132,23 +83,56 @@ class FileDatabase:
                             inserted into the database.
         :type file_records: List[FileRecord]
         """
+        if not file_records:
+            return
+
         sql = """
             INSERT INTO file_tracking (
-                file_hash, file_path, file_size, converted_path,
-                converted_hash, converted_size, category, guild_usage, created_at
+                file_hash,
+                file_path,
+                file_size,
+                converted_path,
+                converted_hash,
+                converted_size,
+                category,
+                created_at
             )
-            VALUES (:file_hash, :file_path, :file_size, :converted_path,
-                :converted_hash, :converted_size, :category, :guild_usage, :created_at)
+            VALUES (
+                :file_hash,
+                :file_path,
+                :file_size,
+                :converted_path,
+                :converted_hash,
+                :converted_size,
+                :category,
+                :created_at
+            )
         """
 
-        data_to_insert: list[Any] = [
-            rec.model_dump(mode="json") for rec in file_records
-        ]
-        async with self.conn.cursor() as cursor:
-            await cursor.executemany(sql, data_to_insert)
-            await self.conn.commit()
+        data_to_insert = [self._serialize_insert_record(rec) for rec in file_records]
+        async with self.database.transaction_write("insert_file_records") as conn:
+            await conn.executemany(sql, data_to_insert)
 
-    async def _row_to_file_record(self, row: aiosqlite.Row) -> FileRecord:
+    @staticmethod
+    def _serialize_insert_record(file_record: FileRecord) -> dict[str, Any]:
+        """Serialize insert payload while keeping legacy guild_usage untouched."""
+        return {
+            "file_hash": file_record.file_hash,
+            "file_path": str(file_record.file_path),
+            "file_size": file_record.file_size,
+            "converted_path": (
+                str(file_record.converted_path)
+                if file_record.converted_path is not None
+                else None
+            ),
+            "converted_hash": file_record.converted_hash,
+            "converted_size": file_record.converted_size,
+            "category": file_record.category,
+            "created_at": file_record.created_at.isoformat(),
+        }
+
+    @staticmethod
+    def _row_to_file_record(row: aiosqlite.Row) -> FileRecord:
         row_dict = dict(row)
         return FileRecord.model_validate(row_dict)
 
@@ -168,7 +152,7 @@ class FileDatabase:
             row = await cursor.fetchone()
             if row is None:
                 return None
-            return await self._row_to_file_record(row)
+            return self._row_to_file_record(row)
 
     async def increment_send_count(
         self,
@@ -184,30 +168,28 @@ class FileDatabase:
         :return: The updated file record if successful, otherwise None.
         :rtype: FileRecord | None
         """
-        sql = """
-        UPDATE file_tracking SET
-            guild_usage = json_set(
-                guild_usage,
-                '$.' || ? || '.send_count',
-                COALESCE(json_extract(guild_usage, '$.' || ? || '.send_count'), 0) + 1,
-                '$.' || ? || '.last_sent',
-                CURRENT_TIMESTAMP
-            )
-        WHERE file_hash = ?
-        RETURNING *
+        upsert_sql = """
+            INSERT INTO guild_file_usage(file_hash, guild_id, send_count, last_sent)
+            SELECT file_hash, ?, 1, CURRENT_TIMESTAMP
+            FROM file_tracking
+            WHERE file_hash = ?
+            ON CONFLICT(file_hash, guild_id)
+            DO UPDATE SET
+                send_count = send_count + 1,
+                last_sent = CURRENT_TIMESTAMP
         """
+        select_sql = "SELECT * FROM file_tracking WHERE file_hash = ?"
+
         try:
-            async with self.conn.cursor() as cursor:
-                await cursor.execute(sql, (guild_id, guild_id, guild_id, file_hash))
-                updated = await cursor.fetchone()
-                if not updated:
-                    await self.conn.rollback()
-                    return None
-                await self.conn.commit()
-                return await self._row_to_file_record(updated)
+            async with self.database.transaction_write("increment_send_count") as conn:
+                await conn.execute(upsert_sql, (guild_id, file_hash))
+                async with conn.execute(select_sql, (file_hash,)) as cursor:
+                    updated = await cursor.fetchone()
+                    if updated is None:
+                        return None
+                    return self._row_to_file_record(updated)
         except aiosqlite.Error:
-            logger.exception("Error incrementing send count.")
-            await self.conn.rollback()
+            logger.exception("Error incrementing send count")
             return None
 
     async def update_converted_file(
@@ -238,13 +220,16 @@ class FileDatabase:
         WHERE file_hash = ?
         RETURNING *"""
         values = (str(converted_path), converted_hash, converted_size, file_hash)
-        async with self.conn.cursor() as cursor:
-            await cursor.execute(sql, values)
+        async with (
+            self.database.transaction_write(
+                "update_converted_file",
+            ) as conn,
+            conn.execute(sql, values) as cursor,
+        ):
             updated = await cursor.fetchone()
-            await self.conn.commit()
             if updated is None:
                 return None
-            return await self._row_to_file_record(updated)
+            return self._row_to_file_record(updated)
 
     async def clear_conversion(self, file_hash: str) -> FileRecord | None:
         """Clear the conversion details for a file record.
@@ -261,13 +246,16 @@ class FileDatabase:
         converted_size = NULL
         WHERE file_hash = ?
         RETURNING *"""
-        async with self.conn.cursor() as cursor:
-            await cursor.execute(sql, (file_hash,))
+        async with (
+            self.database.transaction_write(
+                "clear_conversion",
+            ) as conn,
+            conn.execute(sql, (file_hash,)) as cursor,
+        ):
             updated = await cursor.fetchone()
-            await self.conn.commit()
             if updated is None:
                 return None
-            return await self._row_to_file_record(updated)
+            return self._row_to_file_record(updated)
 
     async def delete_file_record_by_hash(self, file_hash: str) -> bool:
         """Delete a file record from the database.
@@ -277,12 +265,15 @@ class FileDatabase:
         """
         sql = "DELETE FROM file_tracking WHERE file_hash = ?"
         try:
-            async with self.conn.execute(sql, (file_hash,)) as cursor:
-                await self.conn.commit()
+            async with (
+                self.database.transaction_write(
+                    "delete_file_record_by_hash",
+                ) as conn,
+                conn.execute(sql, (file_hash,)) as cursor,
+            ):
                 return cursor.rowcount > 0
         except aiosqlite.Error:
             logger.exception("Failed to delete file record: %s", file_hash)
-            await self.conn.rollback()
             return False
 
     async def get_file_record_by_path(self, file_path: Path) -> FileRecord | None:
@@ -297,7 +288,7 @@ class FileDatabase:
             row = await cursor.fetchone()
             if row is None:
                 return None
-            return await self._row_to_file_record(row)
+            return self._row_to_file_record(row)
 
     async def delete_file_record_by_path(self, file_path: Path) -> bool:
         """Delete a file record from the database based on its file path.
@@ -307,12 +298,15 @@ class FileDatabase:
         """
         sql = "DELETE FROM file_tracking WHERE file_path = ?"
         try:
-            async with self.conn.execute(sql, (str(file_path),)) as cursor:
-                await self.conn.commit()
+            async with (
+                self.database.transaction_write(
+                    "delete_file_record_by_path",
+                ) as conn,
+                conn.execute(sql, (str(file_path),)) as cursor,
+            ):
                 return cursor.rowcount > 0
         except aiosqlite.Error:
             logger.exception("Failed to delete by path: %s", file_path)
-            await self.conn.rollback()
             return False
 
     async def get_count_of_type(
@@ -338,19 +332,18 @@ class FileDatabase:
         :return list[FileRecord]: A list of file records that have not been sent.
         """
         sql = """
-        SELECT *
-        FROM file_tracking
-        WHERE category = ?
-        AND (
-            guild_usage IS NULL
-            OR json_extract(guild_usage, '$.' || ?) IS NULL
-            OR json_extract(guild_usage, '$.' || ? || '.send_count') = 0
-        )
+        SELECT ft.*
+        FROM file_tracking AS ft
+        LEFT JOIN guild_file_usage AS gfu
+            ON gfu.file_hash = ft.file_hash
+            AND gfu.guild_id = ?
+        WHERE ft.category = ?
+            AND COALESCE(gfu.send_count, 0) = 0
         """
         async with self.conn.cursor() as cursor:
-            await cursor.execute(sql, (category, guild_id, guild_id))
+            await cursor.execute(sql, (guild_id, category))
             rows = await cursor.fetchall()
-            return [await self._row_to_file_record(row) for row in rows]
+            return [self._row_to_file_record(row) for row in rows]
 
     async def get_files_larger_than(self, size: int) -> list[FileRecord]:
         """Get all file records that are larger than a specific size.
@@ -363,7 +356,7 @@ class FileDatabase:
         async with self.conn.cursor() as cursor:
             await cursor.execute(sql, (size,))
             rows = await cursor.fetchall()
-            return [await self._row_to_file_record(row) for row in rows]
+            return [self._row_to_file_record(row) for row in rows]
 
     async def get_all_file_hashes(self) -> tuple[str, ...]:
         """Get all file hashes from the database.
@@ -398,4 +391,4 @@ class FileDatabase:
         async with self.conn.cursor() as cursor:
             await cursor.execute(sql, (f"%{filename}%",))
             rows = await cursor.fetchall()
-            return [await self._row_to_file_record(row) for row in rows]
+            return [self._row_to_file_record(row) for row in rows]
