@@ -9,7 +9,7 @@ import aiosqlite
 import pytest
 
 from core.db import Database
-from core.models import FileRecord
+from core.models import FileConversion, FileRecord
 from core.repositories import FileRepository
 
 
@@ -35,9 +35,9 @@ class TestDatabaseBasics:
         ) as cursor:
             indexes = await cursor.fetchall()
         index_names = [idx[0] for idx in indexes]
-        assert "idx_file_hash" in index_names
+        assert "idx_file_hash" not in index_names
         assert "idx_category" in index_names
-        assert "idx_guild_usage" in index_names
+        assert "idx_guild_usage" not in index_names
 
     async def test_database_connection_lifecycle(self, *, tmp_path: Path) -> None:
         """Test proper connection opening and closing."""
@@ -87,7 +87,7 @@ class TestInsertOperations:
         assert retrieved.file_path == record.file_path
         assert retrieved.file_hash == record.file_hash
         assert retrieved.file_size == record.file_size
-        assert retrieved.guild_usage == {}
+        assert "guild_usage" not in retrieved.model_fields_set
 
     async def test_duplicate_hash_insertion(
         self,
@@ -135,9 +135,11 @@ class TestInsertOperations:
     ) -> None:
         """Test inserting record with pre-filled converted fields."""
         record = sample_file_record
-        record.converted_path = Path("converted/file.webp")
-        record.converted_hash = "converted_hash_123"
-        record.converted_size = 5000
+        record.conversion = FileConversion(
+            file_path=Path("converted/file.webp"),
+            file_hash="converted_hash_123",
+            file_size=5000,
+        )
 
         await database.insert_file_record(record)
 
@@ -584,19 +586,19 @@ class TestConcurrencyAndTransactions:
                 file_path=Path("rollback_test/test.png"),
                 file_hash="d" * 64,
                 file_size=100,
-                category="test",
+                category="meme",
                 created_at=datetime.now(UTC),
             )
             await repo.insert_file_record(record)
             assert await repo.get_file_record_by_hash("d" * 64) is not None
 
-            with pytest.raises(OverflowError):
+            with pytest.raises(ValueError, match="file_size"):
                 await repo.insert_file_record(
                     FileRecord(
                         file_path=Path("rollback_test/fail.png"),
                         file_hash="e" * 64,
                         file_size=2**63,  # Overflow for SQLite INTEGER
-                        category="test",
+                        category="meme",
                         created_at=datetime.now(UTC),
                     ),
                 )
@@ -620,7 +622,7 @@ class TestDataValidation:
             file_path=Path("timezone_test/test.png"),
             file_hash="b" * 64,
             file_size=100,
-            category="test",
+            category="meme",
             created_at=tz_aware_dt,
         )
         await database.insert_file_record(record)
@@ -637,7 +639,7 @@ class TestDataValidation:
             file_path=rel_path,
             file_hash="path_test_1",
             file_size=100,
-            category="test",
+            category="meme",
             created_at=datetime.now(UTC),
         )
         await database.insert_file_record(record)
@@ -710,18 +712,15 @@ class TestEdgeCases:
 
     async def test_empty_category_string(self, *, database: FileRepository) -> None:
         """Test handling of empty category."""
-        record = FileRecord(
-            file_path=Path("test.png"),
-            file_hash="empty_cat",
-            file_size=100,
-            category="",  # Empty string
-            created_at=datetime.now(UTC),
-        )
-        await database.insert_file_record(record)
-
-        retrieved = await database.get_file_record_by_hash("empty_cat")
-        assert retrieved is not None
-        assert retrieved.category == ""
+        with pytest.raises(ValueError, match="category"):
+            _ = FileRecord(
+                file_path=Path("test.png"),
+                file_hash="empty_cat",
+                file_size=100,
+                category="",
+                created_at=datetime.now(UTC),
+            )
+        assert await database.get_file_record_by_hash("empty_cat") is None
 
     async def test_unicode_file_paths(self, *, database: FileRepository) -> None:
         """Test handling of Unicode characters in paths."""
@@ -730,7 +729,7 @@ class TestEdgeCases:
             file_path=unicode_path,
             file_hash="unicode_test",
             file_size=100,
-            category="test",
+            category="meme",
             created_at=datetime.now(UTC),
         )
         await database.insert_file_record(record)
@@ -746,7 +745,7 @@ class TestEdgeCases:
             file_path=Path("test.png"),
             file_hash=long_hash,
             file_size=100,
-            category="test",
+            category="meme",
             created_at=datetime.now(UTC),
         )
         await database.insert_file_record(record)
@@ -760,7 +759,7 @@ class TestEdgeCases:
             file_path=Path("empty.txt"),
             file_hash="zero_size",
             file_size=0,
-            category="test",
+            category="meme",
             created_at=datetime.now(UTC),
         )
         await database.insert_file_record(record)
@@ -818,7 +817,7 @@ class TestIndexEffectiveness:
         for i in range(1_000):
             rec = sample_file_record.model_copy()
             rec.file_hash = f"idx_test_{i:05d}"
-            rec.category = f"cat_{i % 100}"
+            rec.category = "meme" if i % 2 else "private"
             records.append(rec)
         await database.insert_file_records(records)
 
@@ -934,7 +933,7 @@ class TestDataIntegrity:
             file_path=Path("large.bin"),
             file_hash="large_file",
             file_size=max_safe_int,
-            category="test",
+            category="meme",
             created_at=datetime.now(UTC),
         )
         await database.insert_file_record(record)

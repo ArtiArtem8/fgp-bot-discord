@@ -128,19 +128,19 @@ class TestPerformance:
         async_benchmark: AsyncBenchmarkCallable,
     ) -> None:
         """Benchmark category-based query performance."""
-        # Insert 10k records across 10 categories (once)
+        # Insert 50k records across both supported categories (once)
         records: list[FileRecord] = []
         for i in range(50_000):
             rec = sample_file_record.model_copy()
             rec.file_hash = f"cat_perf_{i:06d}"
-            rec.category = f"category_{i % 10}"
+            rec.category = "meme" if i % 2 else "private"
             records.append(rec)
 
         await database.insert_file_records(records)
 
         # Benchmark category query (read-only, no conflicts)
         async def query_category() -> None:
-            _ = await database.get_count_of_type("category_5")
+            _ = await database.get_count_of_type("meme")
 
         result = await async_benchmark(
             query_category,

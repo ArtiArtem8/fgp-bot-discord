@@ -61,6 +61,7 @@ class Database:
         self._conn.row_factory = aiosqlite.Row
 
         try:
+            _ = await self._migration_state()
             await self._apply_pragmas()
             await self.run_migrations()
         except BaseException:
@@ -104,8 +105,7 @@ class Database:
 
     async def run_migrations(self) -> None:
         """Apply SQL migrations based on `PRAGMA user_version`."""
-        available = await asyncio.to_thread(self._discover_migrations)
-        current_version = await self._get_user_version()
+        available, current_version = await self._migration_state()
         logger.info("Current schema version: %d", current_version)
 
         pending = [item for item in available if item[0] > current_version]
@@ -139,6 +139,21 @@ class Database:
             )
 
         logger.info("Schema migration complete. New version: %d", pending[-1][0])
+
+    async def _migration_state(self) -> tuple[list[tuple[int, Path]], int]:
+        """Reject a newer schema before changing pragmas or running application SQL."""
+        available = await asyncio.to_thread(self._discover_migrations)
+        current_version = await self._get_user_version()
+
+        supported_version = max((version for version, _ in available), default=0)
+        if current_version > supported_version:
+            msg = (
+                f"Database schema {current_version} is newer than supported "
+                f"version {supported_version}; use a matching application version"
+            )
+            raise RuntimeError(msg)
+
+        return available, current_version
 
     def _discover_migrations(self) -> list[tuple[int, Path]]:
         """List migration SQL files in deterministic ascending order."""

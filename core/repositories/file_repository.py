@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("FileRepository")
 _TEXT_ADAPTER = TypeAdapter(str)
 _COUNT_ADAPTER = TypeAdapter(int)
+_DATE_ADAPTER = TypeAdapter(datetime)
 
 
 class FileRepository:
@@ -138,7 +140,24 @@ class FileRepository:
 
     @staticmethod
     def _row_to_file_record(row: aiosqlite.Row) -> FileRecord:
-        row_dict = dict(row)
+        """Parse SQLite's text representations before strict domain validation."""
+        row_dict: dict[str, object] = dict(row)
+        _ = row_dict.pop("guild_usage", None)  # Legacy snapshot is not live usage.
+        row_dict["file_path"] = Path(
+            _TEXT_ADAPTER.validate_python(row_dict["file_path"], strict=True)
+        )
+        row_dict["created_at"] = _DATE_ADAPTER.validate_python(
+            _TEXT_ADAPTER.validate_python(row_dict["created_at"], strict=True)
+        )
+        path = row_dict.pop("converted_path")
+        digest = row_dict.pop("converted_hash")
+        size = row_dict.pop("converted_size")
+        if path is not None or digest is not None or size is not None:
+            row_dict["conversion"] = {
+                "file_path": Path(_TEXT_ADAPTER.validate_python(path, strict=True)),
+                "file_hash": digest,
+                "file_size": size,
+            }
         return FileRecord.model_validate(row_dict)
 
     async def get_file_record_by_hash(self, file_hash: str) -> FileRecord | None:

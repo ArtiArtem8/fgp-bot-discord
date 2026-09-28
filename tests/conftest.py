@@ -17,7 +17,7 @@ from _pytest.config import Config
 from _pytest.terminal import TerminalReporter
 
 from core.db import Database
-from core.models import FileRecord
+from core.models import FileConversion, FileRecord
 from core.repositories import FileRepository
 
 _FAST_BENCHMARK_THRESHOLD = 0.001
@@ -68,13 +68,20 @@ def file_record_factory_fixture() -> Callable[..., FileRecord]:
         )
         created_at = overrides.get("created_at", datetime.now(UTC))
 
+        conversion = None
+        if overrides.get("converted_path") is not None:
+            conversion = FileConversion.model_validate(
+                {
+                    "file_path": overrides.get("converted_path"),
+                    "file_hash": overrides.get("converted_hash"),
+                    "file_size": overrides.get("converted_size"),
+                }
+            )
         return FileRecord(
             file_path=file_path,
             file_hash=file_hash,
             file_size=overrides.get("file_size", 12_345),
-            converted_path=overrides.get("converted_path"),
-            converted_hash=overrides.get("converted_hash"),
-            converted_size=overrides.get("converted_size"),
+            conversion=conversion,
             category=overrides.get("category", "meme"),
             created_at=created_at,
         )

@@ -13,7 +13,7 @@ import discord
 import pytest
 
 from config import MAX_FILE_SIZE
-from core.models import FileRecord
+from core.models import FileConversion, FileRecord
 from core.repositories import FileRepository
 from core.services.delivery_service import IdentifierViewFactories, LocalDeliveryService
 from core.services.file_manager import FileManager
@@ -341,9 +341,9 @@ async def test_successful_compression_flow(
     )
     stored = sample_file_record.model_copy(
         update={
-            "converted_path": output,
-            "converted_hash": "converted",
-            "converted_size": 2,
+            "conversion": FileConversion(
+                file_path=output, file_hash="converted", file_size=2
+            ),
         }
     )
     monkeypatch.setattr(

@@ -8,7 +8,7 @@ import pytest
 
 from cogs.local_cog import LocalCog
 from cogs.views.local_views import CompressionConfirmationView, CompressionOptionView
-from core.models import FileRecord
+from core.models import FileConversion, FileRecord
 from core.repositories import FileRepository
 from core.services.file_manager import FileManager
 from main import FGPBot
@@ -55,9 +55,9 @@ async def test_remove_resolves_canonical_hash(
     """Both known hashes remove the same real SQLite record without touching disk."""
     record = sample_file_record.model_copy(
         update={
-            "converted_path": Path("converted.jpg"),
-            "converted_hash": "b" * 64,
-            "converted_size": 1,
+            "conversion": FileConversion(
+                file_path=Path("converted.jpg"), file_hash="b" * 64, file_size=1
+            ),
         }
     )
     await database.insert_file_record(record)

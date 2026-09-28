@@ -22,7 +22,7 @@ from discord.utils import format_dt
 
 from config import MAX_FILE_SIZE
 from core.exceptions import NoReadyFileError
-from core.models import FileRecord
+from core.models import FileConversion, FileRecord
 from core.services.file_variants import available_file_path
 from utils import get_file_size
 
@@ -725,9 +725,11 @@ class LocalDeliveryService:
                 await self.bot.file_manager.discard_pending_file(file_record)
                 return
             # The pending upload owns both paths until publication or discard.
-            file_record.converted_path = compressed_record.file_path
-            file_record.converted_hash = compressed_record.file_hash
-            file_record.converted_size = compressed_record.file_size
+            file_record.conversion = FileConversion(
+                file_path=compressed_record.file_path,
+                file_hash=compressed_record.file_hash,
+                file_size=compressed_record.file_size,
+            )
             inserted = await self.bot.file_manager.add_file_to_db(file_record)
             if inserted is None:
                 _ = await self.edit_message(

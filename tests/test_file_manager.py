@@ -17,7 +17,7 @@ import core.services.file_manager as manager_module
 from config import MAX_FILE_SIZE
 from core.db import Database
 from core.exceptions import NoReadyFileError
-from core.models import FileRecord
+from core.models import FileConversion, FileRecord
 from core.repositories import FileRepository
 from core.services.delivery_service import LocalDeliveryService
 from core.services.file_manager import FileManager
@@ -168,11 +168,9 @@ async def test_invalid_and_missing_uploads(
         file_path=tmp_path / "missing",
         file_hash="missing",
         file_size=1,
-        category="unknown",
+        category="meme",
         created_at=datetime.now(UTC),
     )
-    assert await manager.add_file_to_db(record) is None
-    record.category = "meme"
     assert await manager.add_file_to_db(record) is None
     assert await manager.compress_file(record) is None
     await manager.delete_original_file(record)
@@ -322,9 +320,10 @@ async def test_ready_file_after_four_large_candidates_is_selected(
     ]
     ready = records[-1]
     if converted:
-        ready.converted_path = tmp_path / "small.png"
-        ready.converted_hash = "small"
-        ready.converted_size = 10
+        ready.conversion = FileConversion(
+            file_path=tmp_path / "small.png", file_hash="small", file_size=10
+        )
+        assert ready.converted_path is not None
         _ = ready.converted_path.write_bytes(b"small")
     else:
         ready.file_size = 10
@@ -516,10 +515,8 @@ async def test_partial_disk_delete_can_be_completed_on_retry(
     )
     converted = record.file_path.parent.parent / "converted.png"
     _ = converted.write_bytes(b"small")
-    record.converted_path, record.converted_hash, record.converted_size = (
-        converted,
-        "small",
-        5,
+    record.conversion = FileConversion(
+        file_path=converted, file_hash="small", file_size=5
     )
     _ = await manager.add_file_to_db(record)
 

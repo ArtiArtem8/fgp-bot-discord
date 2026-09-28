@@ -4,48 +4,82 @@ from __future__ import annotations
 
 from datetime import datetime  # noqa: TC003
 from pathlib import Path  # noqa: TC003
+from typing import Annotated, ClassVar
 
 from pydantic import (
     BaseModel,
+    ConfigDict,
     Field,
-    TypeAdapter,
     field_validator,
 )
+
+type ContentHash = Annotated[
+    str, Field(strict=True, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+]
+
+
+class FileConversion(BaseModel):
+    """A complete immutable conversion; absence is represented by None.
+
+    New content uses SHA-256. Existing opaque ASCII identifiers remain readable
+    for compatibility with imported libraries; empty or unsafe identifiers fail.
+    """
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(
+        strict=True, frozen=True, extra="forbid"
+    )
+    file_path: Path
+    file_hash: ContentHash
+    file_size: int = Field(ge=0, le=2**63 - 1)
 
 
 class GuildUsage(BaseModel):
     """Guild usage counters for a file record."""
 
-    send_count: int = 0
+    model_config: ClassVar[ConfigDict] = ConfigDict(
+        strict=True, validate_assignment=True
+    )
+    send_count: int = Field(default=0, ge=0, le=2**63 - 1)
     last_sent: datetime | None = None
-
-
-_GUILD_USAGE_ADAPTER = TypeAdapter(dict[str, GuildUsage])
 
 
 class FileRecord(BaseModel):
     """Represents a local file record stored in SQLite."""
 
-    id: int | None = None
-    file_hash: str
+    model_config: ClassVar[ConfigDict] = ConfigDict(
+        strict=True, validate_assignment=True, extra="forbid"
+    )
+    id: int | None = Field(default=None, gt=0)
+    file_hash: ContentHash
     file_path: Path
-    file_size: int
-    converted_path: Path | None = None
-    converted_hash: str | None = None
-    converted_size: int | None = None
+    file_size: int = Field(ge=0, le=2**63 - 1)
+    conversion: FileConversion | None = None
     category: str = "meme"
-    guild_usage: dict[str, GuildUsage] = Field(default_factory=dict)  # legacy
     created_at: datetime
 
-    @field_validator("guild_usage", mode="before")
+    @field_validator("category")
     @classmethod
-    def validate_guild_usage(cls, value: object) -> dict[str, GuildUsage]:
-        """Accept dict/JSON-string payload and normalize into GuildUsage map."""
-        if value is None or value == "":
-            return {}
-        if isinstance(value, str):
-            return _GUILD_USAGE_ADAPTER.validate_json(value)
-        return _GUILD_USAGE_ADAPTER.validate_python(value)
+    def validate_category(cls, value: str) -> str:
+        """Reject unsupported library categories before any filesystem effects."""
+        if value not in {"meme", "private"}:
+            msg = "Unsupported media category"
+            raise ValueError(msg)
+        return value
+
+    @property
+    def converted_path(self) -> Path | None:
+        """Return the path only when complete conversion metadata exists."""
+        return self.conversion.file_path if self.conversion else None
+
+    @property
+    def converted_hash(self) -> str | None:
+        """Return the converted content identity."""
+        return self.conversion.file_hash if self.conversion else None
+
+    @property
+    def converted_size(self) -> int | None:
+        """Return the converted byte count."""
+        return self.conversion.file_size if self.conversion else None
 
 
 def ready_file_path(record: FileRecord, size_limit: int) -> Path | None:
