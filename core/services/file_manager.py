@@ -18,7 +18,9 @@ from pathlib import Path
 import discord
 
 from config import CATEGORY_MAP, CONVERTED_DIR, MAX_FILE_SIZE
+from core.exceptions import NoReadyFileError
 from core.models import FileRecord
+from core.models.file_record import ready_file_path
 from core.repositories import FileRepository
 from utils import (
     file_exists,
@@ -345,6 +347,37 @@ class FileManager:
                 logger.warning("Unsupported file type: %s", record.file_path)
                 return None
 
+            # Finishing owns a filesystem worker. Cancellation must wait for it
+            # before removing paths that the worker may still write or open.
+            task = asyncio.create_task(
+                self._finish_compression(record, compressed_path)
+            )
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                try:
+                    completed = await task
+                # This task belongs to the cancelled operation; report its failure
+                # without replacing the caller's cancellation with a cleanup error.
+                # pylint: disable-next=broad-exception-caught
+                except Exception:
+                    logger.exception(
+                        "Compression finalization failed during cancellation"
+                    )
+                else:
+                    await self.try_unlink(completed.file_path)
+                raise
+
+        except (OSError, ValueError, RuntimeError):
+            logger.exception("Compression failed.")
+            return None
+
+    async def _finish_compression(
+        self, record: FileRecord, compressed_path: Path
+    ) -> FileRecord:
+        """Own intermediate paths until complete metadata is ready for the caller."""
+        async with contextlib.AsyncExitStack() as cleanup:
+            _ = cleanup.push_async_callback(self.try_unlink, compressed_path)
             converted_dir = CONVERTED_DIR / record.category
             await asyncio.to_thread(converted_dir.mkdir, parents=True, exist_ok=True)
             compressed_stem = f"{record.file_path.stem}_compressed"
@@ -364,24 +397,19 @@ class FileManager:
                     counter += 1
                     continue
 
-                try:
-                    _ = await asyncio.to_thread(compressed_path.replace, final_path)
-                except Exception:
-                    await self.try_unlink(final_path)
-                    raise
+                _ = cleanup.push_async_callback(self.try_unlink, final_path)
+                _ = await asyncio.to_thread(compressed_path.replace, final_path)
                 break
 
-            return FileRecord(
+            completed = FileRecord(
                 file_path=final_path,
                 file_hash=await hash_file(final_path),
                 file_size=await get_file_size(final_path),
                 category=record.category,
                 created_at=datetime.now(UTC),
             )
-
-        except (OSError, ValueError, RuntimeError):
-            logger.exception("Compression failed.")
-            return None
+            _ = cleanup.pop_all()
+            return completed
 
     async def fetch_unsent_file(
         self,
@@ -392,7 +420,8 @@ class FileManager:
 
         :param str guild_id: The guild ID
         :param str category: The category of the file
-        :return: The file record if found, otherwise None
+        :return: A ready record, or None only when there are no unsent records.
+        :raises NoReadyFileError: Unsent records exist but could not be prepared.
         :rtype: FileRecord | None
         """
         max_attempts = 4
@@ -401,21 +430,17 @@ class FileManager:
         if not records:
             return None
         random.shuffle(records)
-        for record in records[:max_attempts]:
-            if record.file_size <= MAX_FILE_SIZE:
+        for record in records:
+            if ready_file_path(record, MAX_FILE_SIZE) is not None:
                 return record
+        for record in records[:max_attempts]:
             converted = await self.compress_file_into_db(record)
-            if (
-                converted
-                and (converted.converted_size or converted.file_size) <= MAX_FILE_SIZE
-            ):
+            if converted and ready_file_path(converted, MAX_FILE_SIZE) is not None:
                 return converted
-        logger.warning(
-            "Failed to find a file under the size limit for guild %s and category %s",
-            guild_id,
-            category,
+        raise NoReadyFileError(
+            min(len(records), max_attempts),
+            budget_exhausted=len(records) > max_attempts,
         )
-        return None
 
     async def try_unlink(self, path: Path) -> None:
         """Attempt to delete the specified file path, logging any errors.
@@ -432,6 +457,10 @@ class FileManager:
 
     async def delete_file_record(self, file_record: FileRecord) -> None:
         """Remove the file record from the database and delete associated files.
+
+        Retain metadata until every unlink succeeds. A failed operation can be
+        retried: missing copies are accepted, filesystem and database errors propagate.
+        Filesystem removal and the database transaction are not atomic together.
 
         :param FileRecord file_record: The file record to delete
         """

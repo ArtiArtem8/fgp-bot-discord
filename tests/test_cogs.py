@@ -6,6 +6,7 @@ import secrets
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock
 
+import aiosqlite
 import discord
 import pytest
 
@@ -363,3 +364,34 @@ async def test_extension_registration() -> None:
         assert len(bot.cogs) == 4
     finally:
         await bot.close()
+
+
+@pytest.mark.parametrize("database_error", [False, True])
+async def test_remove_does_not_report_false_success(
+    *,
+    sample_file_record: FileRecord,
+    monkeypatch: pytest.MonkeyPatch,
+    database_error: bool,
+) -> None:
+    """Concurrent removal and database failure have distinct, truthful responses."""
+    bot = local_bot()
+    cog = LocalCog(bot)
+    harness = InteractionHarness()
+    edit = AsyncMock()
+    harness.followup.return_value = double(discord.WebhookMessage, edit=edit)
+    monkeypatch.setattr(
+        bot.file_manager,
+        "get_file_record_by_hash",
+        AsyncMock(return_value=sample_file_record),
+    )
+    remove = AsyncMock(
+        return_value=False,
+        side_effect=aiosqlite.OperationalError("blocked") if database_error else None,
+    )
+    monkeypatch.setattr(bot.file_manager.db, "delete_file_record_by_hash", remove)
+    await invoke(cog.remove_file, cog, harness.interaction, file_hash="hash")
+    response = str(edit.call_args)
+    assert (
+        "Failed to remove file" if database_error else "already removed"
+    ) in response
+    assert "Removed file record" not in response

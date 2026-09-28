@@ -52,3 +52,14 @@ class FileTooLargeError(Exception):
             f"{self.max_size_mb:.1f}MB after compression"
         )
         super().__init__(msg)
+
+
+class NoReadyFileError(Exception):
+    """Unsent records exist, but this request could not prepare a deliverable file."""
+
+    def __init__(self, attempts: int, *, budget_exhausted: bool) -> None:
+        """Describe a bounded preparation failure separately from an empty library."""
+        message = f"Unsent files exist, but {attempts} preparation attempts failed."
+        if budget_exhausted:
+            message += " More candidates remain; try again."
+        super().__init__(message)

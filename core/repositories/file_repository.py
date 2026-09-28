@@ -266,7 +266,8 @@ class FileRepository:
         """Delete a file record from the database.
 
         :param str file_hash: The file hash of the file record to delete.
-        :return bool: True if the file record was successfully deleted, False otherwise.
+        :return bool: True if deleted, False only if the record was already absent.
+        :raises aiosqlite.Error: If the deletion transaction fails.
         """
         sql = "DELETE FROM file_tracking WHERE file_hash = ?"
         try:
@@ -279,7 +280,7 @@ class FileRepository:
                 return cursor.rowcount > 0
         except aiosqlite.Error:
             logger.exception("Failed to delete file record: %s", file_hash)
-            return False
+            raise
 
     async def get_file_record_by_path(self, file_path: Path) -> FileRecord | None:
         """Get a file record from the database based on its exact file path.
@@ -299,7 +300,8 @@ class FileRepository:
         """Delete a file record from the database based on its file path.
 
         :param Path file_path: The file path of the file record to delete.
-        :return bool: True if the file record was successfully deleted, False otherwise.
+        :return bool: True if deleted, False only if the record was already absent.
+        :raises aiosqlite.Error: If the deletion transaction fails.
         """
         sql = "DELETE FROM file_tracking WHERE file_path = ?"
         try:
@@ -312,7 +314,7 @@ class FileRepository:
                 return cursor.rowcount > 0
         except aiosqlite.Error:
             logger.exception("Failed to delete by path: %s", file_path)
-            return False
+            raise
 
     async def get_count_of_type(
         self,

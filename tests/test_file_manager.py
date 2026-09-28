@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import random
+import threading
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,12 +16,14 @@ import pytest
 import core.services.file_manager as manager_module
 from config import MAX_FILE_SIZE
 from core.db import Database
+from core.exceptions import NoReadyFileError
 from core.models import FileRecord
 from core.repositories import FileRepository
 from core.services.delivery_service import LocalDeliveryService
 from core.services.file_manager import FileManager
 from main import FGPBot
 from tests.doubles import InteractionHarness, double
+from utils import remove_file, touch_file_exclusive
 
 
 @pytest.fixture(name="manager")
@@ -250,3 +254,285 @@ async def test_interrupted_accounting_is_reconciled_before_another_delivery(
     await service.send_random_file(second.interaction, message, "guild", "meme")
     second.channel_send.assert_not_awaited()
     assert await manager.db.get_unsent_files("guild", "meme") == []
+
+
+@pytest.mark.parametrize("stage", ["hash_file", "get_file_size", "failed_hash"])
+async def test_cancelled_conversion_removes_owned_output(
+    *, manager: FileManager, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stage: str
+) -> None:
+    """Cancellation during metadata extraction leaves no orphaned conversion."""
+    record = await manager.download_file(
+        double(
+            discord.Attachment,
+            filename="source.png",
+            read=AsyncMock(return_value=b"source"),
+        ),
+        "meme",
+    )
+    temporary = record.file_path.with_name("temporary.png")
+    _ = temporary.write_bytes(b"converted")
+    monkeypatch.setattr(
+        manager_module, "compress_image", AsyncMock(return_value=temporary)
+    )
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def metadata(_path: Path) -> str | int:
+        started.set()
+        _ = await release.wait()
+        if stage == "failed_hash":
+            msg = "hash failed during cancellation"
+            raise OSError(msg)
+        return "hash" if stage == "hash_file" else 9
+
+    monkeypatch.setattr(
+        manager_module, "hash_file" if stage == "failed_hash" else stage, metadata
+    )
+    task = asyncio.create_task(manager.compress_file(record))
+    async with asyncio.timeout(5):
+        _ = await started.wait()
+        _ = task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            _ = await task
+    assert record.file_path.read_bytes() == b"source"
+    assert not temporary.exists()
+    assert not list((tmp_path / "converted").rglob("*.png"))
+
+
+@pytest.mark.parametrize("converted", [False, True])
+async def test_ready_file_after_four_large_candidates_is_selected(
+    *,
+    manager: FileManager,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    converted: bool,
+) -> None:
+    """The compression budget never hides an already deliverable candidate."""
+    records = [
+        FileRecord(
+            file_path=tmp_path / f"{index}.png",
+            file_hash=str(index),
+            file_size=MAX_FILE_SIZE + 1,
+            category="meme",
+            created_at=datetime.now(UTC),
+        )
+        for index in range(5)
+    ]
+    ready = records[-1]
+    if converted:
+        ready.converted_path = tmp_path / "small.png"
+        ready.converted_hash = "small"
+        ready.converted_size = 10
+    else:
+        ready.file_size = 10
+    monkeypatch.setattr(manager.db, "get_unsent_files", AsyncMock(return_value=records))
+
+    def retain_order(_records: list[FileRecord]) -> None:
+        pass
+
+    monkeypatch.setattr(random, "shuffle", retain_order)
+    compress = AsyncMock(return_value=None)
+    monkeypatch.setattr(manager, "compress_file_into_db", compress)
+    assert await manager.fetch_unsent_file("guild", "meme") == ready
+    compress.assert_not_awaited()
+
+
+@pytest.mark.parametrize("disk", [False, True])
+async def test_delete_database_failure_is_visible_and_retryable(
+    *, manager: FileManager, disk: bool
+) -> None:
+    """A real SQLite rejection is an error; retry tolerates previously removed files."""
+    record = await manager.download_file(
+        double(
+            discord.Attachment,
+            filename="source.png",
+            read=AsyncMock(return_value=b"source"),
+        ),
+        "meme",
+    )
+    _ = await manager.add_file_to_db(record)
+    async with manager.db.database.transaction_write("reject_delete") as connection:
+        _ = await connection.execute(
+            """CREATE TRIGGER reject_delete BEFORE DELETE ON file_tracking
+            BEGIN SELECT RAISE(ABORT, 'delete blocked'); END"""
+        )
+    operation = (
+        manager.delete_file_record(record)
+        if disk
+        else manager.db.delete_file_record_by_hash(record.file_hash)
+    )
+    with pytest.raises(aiosqlite.IntegrityError, match="delete blocked"):
+        _ = await operation
+    assert await manager.db.get_file_record_by_hash(record.file_hash) is not None
+    assert record.file_path.exists() is not disk
+    async with manager.db.database.transaction_write("allow_delete") as connection:
+        _ = await connection.execute("DROP TRIGGER reject_delete")
+    await manager.delete_file_record(record)
+    assert await manager.db.get_file_record_by_hash(record.file_hash) is None
+    assert not await manager.db.delete_file_record_by_hash(record.file_hash)
+
+
+@pytest.mark.parametrize("stage", ["reservation", "move"])
+async def test_cancelled_conversion_waits_for_filesystem_work(
+    *, manager: FileManager, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stage: str
+) -> None:
+    """Cleanup happens after the active worker finishes, preserving unrelated files."""
+    record = await manager.download_file(
+        double(
+            discord.Attachment,
+            filename="source.png",
+            read=AsyncMock(return_value=b"source"),
+        ),
+        "meme",
+    )
+    temporary = record.file_path.with_name("temporary.png")
+    _ = temporary.write_bytes(b"converted")
+    unrelated = tmp_path / "converted" / "meme" / "source_compressed.png"
+    unrelated.parent.mkdir(parents=True)
+    _ = unrelated.write_bytes(b"keep")
+    monkeypatch.setattr(
+        manager_module, "compress_image", AsyncMock(return_value=temporary)
+    )
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    replace = Path.replace
+
+    def blocked_replace(path: Path, target: Path) -> Path:
+        _ = loop.call_soon_threadsafe(started.set)
+        assert release.wait(5), "worker release timed out"
+        return replace(path, target)
+
+    async def blocked_touch(path: Path) -> None:
+        await touch_file_exclusive(path)
+        started.set()
+        assert await asyncio.to_thread(release.wait, 5), "reservation release timed out"
+
+    if stage == "move":
+        monkeypatch.setattr(Path, "replace", blocked_replace)
+    else:
+        monkeypatch.setattr(manager_module, "touch_file_exclusive", blocked_touch)
+    task = asyncio.create_task(manager.compress_file(record))
+    try:
+        async with asyncio.timeout(5):
+            _ = await started.wait()
+            _ = task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                _ = await task
+    finally:
+        release.set()
+    assert record.file_path.read_bytes() == b"source"
+    assert unrelated.read_bytes() == b"keep"
+    assert not temporary.exists()
+    assert list(unrelated.parent.iterdir()) == [unrelated]
+
+
+@pytest.mark.parametrize("stage", ["replace", "hash_file", "get_file_size"])
+async def test_failed_conversion_cleans_intermediate_files(
+    *, manager: FileManager, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stage: str
+) -> None:
+    """A failed move or metadata read releases both reserved and temporary paths."""
+    record = await manager.download_file(
+        double(
+            discord.Attachment,
+            filename="source.png",
+            read=AsyncMock(return_value=b"source"),
+        ),
+        "meme",
+    )
+    temporary = record.file_path.with_name("temporary.png")
+    _ = temporary.write_bytes(b"converted")
+    monkeypatch.setattr(
+        manager_module, "compress_image", AsyncMock(return_value=temporary)
+    )
+
+    def fail_replace(_path: Path, _target: Path) -> Path:
+        raise PermissionError(stage)
+
+    if stage == "replace":
+        monkeypatch.setattr(Path, "replace", fail_replace)
+    else:
+        monkeypatch.setattr(
+            manager_module, stage, AsyncMock(side_effect=OSError(stage))
+        )
+    assert await manager.compress_file(record) is None
+    assert record.file_path.read_bytes() == b"source"
+    assert not temporary.exists()
+    assert not list((tmp_path / "converted").rglob("*.png"))
+
+
+@pytest.mark.parametrize("count", [1, 5])
+async def test_unready_files_report_preparation_failure(
+    *, manager: FileManager, monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    """Exhausted preparation and an empty library are different user outcomes."""
+    records = [
+        FileRecord(
+            file_path=Path(f"{index}.png"),
+            file_hash=str(index),
+            file_size=MAX_FILE_SIZE + 1,
+            category="meme",
+            created_at=datetime.now(UTC),
+        )
+        for index in range(count)
+    ]
+    monkeypatch.setattr(manager.db, "get_unsent_files", AsyncMock(return_value=records))
+    compress = AsyncMock(return_value=None)
+    monkeypatch.setattr(manager, "compress_file_into_db", compress)
+    with pytest.raises(NoReadyFileError, match="Unsent files exist") as error:
+        _ = await manager.fetch_unsent_file("guild", "meme")
+    assert compress.await_count == min(count, 4)
+    assert ("More candidates remain" in str(error.value)) is (count > 4)
+    service = LocalDeliveryService(
+        double(FGPBot, file_manager=manager),
+        logging.getLogger("tests.delivery"),
+        lambda _guild: "",
+    )
+    edit = AsyncMock()
+    harness = InteractionHarness()
+    await service.send_random_file(
+        harness.interaction, double(discord.WebhookMessage, edit=edit), "guild", "meme"
+    )
+    harness.channel_send.assert_not_awaited()
+    assert "Unsent files exist" in str(edit.call_args)
+
+
+async def test_partial_disk_delete_can_be_completed_on_retry(
+    *, manager: FileManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failure removing the second copy retains metadata and permits retry."""
+    record = await manager.download_file(
+        double(
+            discord.Attachment,
+            filename="source.png",
+            read=AsyncMock(return_value=b"source"),
+        ),
+        "meme",
+    )
+    converted = record.file_path.with_name("converted.png")
+    _ = converted.write_bytes(b"small")
+    record.converted_path, record.converted_hash, record.converted_size = (
+        converted,
+        "small",
+        5,
+    )
+    _ = await manager.add_file_to_db(record)
+
+    async def fail_second(path: Path) -> None:
+        if path == converted:
+            msg = "converted copy busy"
+            raise PermissionError(msg)
+        await remove_file(path)
+
+    monkeypatch.setattr(manager_module, "remove_file", fail_second)
+    with pytest.raises(PermissionError, match="converted copy busy"):
+        await manager.delete_file_record(record)
+    assert not record.file_path.exists()
+    assert converted.exists()
+    assert await manager.db.get_file_record_by_hash(record.file_hash) is not None
+    monkeypatch.setattr(manager_module, "remove_file", remove_file)
+    await manager.delete_file_record(record)
+    assert not converted.exists()
+    assert await manager.db.get_file_record_by_hash(record.file_hash) is None

@@ -46,3 +46,22 @@ class FileRecord(BaseModel):
         if isinstance(value, str):
             return _GUILD_USAGE_ADAPTER.validate_json(value)
         return _GUILD_USAGE_ADAPTER.validate_python(value)
+
+
+def ready_file_path(record: FileRecord, size_limit: int) -> Path | None:
+    """Select an original or complete conversion within the delivery size limit.
+
+    :param record: Stored metadata; existence is checked by the I/O boundary.
+    :param size_limit: Maximum accepted number of bytes, inclusive.
+    :return: Selected path, or None when no representation is ready.
+    """
+    if 0 <= record.file_size <= size_limit:
+        return record.file_path
+    if (
+        record.converted_path is not None
+        and record.converted_hash
+        and record.converted_size is not None
+        and 0 <= record.converted_size <= size_limit
+    ):
+        return record.converted_path
+    return None

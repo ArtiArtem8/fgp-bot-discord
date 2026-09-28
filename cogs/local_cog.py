@@ -296,9 +296,13 @@ class LocalCog(commands.Cog):
                 await self.bot.file_manager.delete_file_record(file_record)
                 response_message = f"Removed file `{file_hash}` and its stored copies."
             else:
-                _ = await self.bot.file_manager.db.delete_file_record_by_hash(file_hash)
+                deleted = await self.bot.file_manager.db.delete_file_record_by_hash(
+                    file_hash
+                )
                 response_message = (
                     f"Removed file record for `{file_hash}` from database."
+                    if deleted
+                    else f"File record `{file_hash}` was already removed."
                 )
                 response_message += (
                     f"\nOriginal file: `{file_record.file_path}`"

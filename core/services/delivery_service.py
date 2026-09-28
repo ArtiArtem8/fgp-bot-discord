@@ -21,7 +21,9 @@ from discord import Interaction, WebhookMessage, ui
 from discord.utils import format_dt
 
 from config import MAX_FILE_SIZE
+from core.exceptions import NoReadyFileError
 from core.models import FileRecord
+from core.models.file_record import ready_file_path
 from utils import get_file_size
 
 COMPRESSIBLE_SUFFIXES: frozenset[str] = frozenset(
@@ -221,8 +223,7 @@ class LocalDeliveryService:
         :param FileRecord file: File metadata to validate.
         :return bool: True when selected representation is within limit.
         """
-        selected = LocalDeliveryService._select_delivery_path(file)
-        return LocalDeliveryService._selected_file_size(file, selected) <= MAX_FILE_SIZE
+        return ready_file_path(file, MAX_FILE_SIZE) is not None
 
     @staticmethod
     def _select_delivery_path(file: FileRecord) -> Path:
@@ -231,14 +232,7 @@ class LocalDeliveryService:
         :param FileRecord file: File metadata record.
         :return Path: Path that should be used for delivery.
         """
-        if (
-            file.converted_size
-            and file.converted_hash
-            and file.converted_path
-            and file.converted_size <= MAX_FILE_SIZE < file.file_size
-        ):
-            return file.converted_path
-        return file.file_path
+        return ready_file_path(file, MAX_FILE_SIZE) or file.file_path
 
     @staticmethod
     def _selected_file_hash(file: FileRecord, selected_path: Path) -> str:
@@ -260,7 +254,7 @@ class LocalDeliveryService:
         :param Path selected_path: Chosen path for sending.
         :return int: Size in bytes for selected representation.
         """
-        if selected_path != file.file_path and file.converted_size:
+        if selected_path != file.file_path and file.converted_size is not None:
             return file.converted_size
         return file.file_size
 
@@ -400,6 +394,9 @@ class LocalDeliveryService:
         """
         try:
             file = await self.bot.file_manager.fetch_unsent_file(guild_id, content_type)
+        except NoReadyFileError as error:
+            _ = await self.edit_message(message, content=str(error), view=None)
+            return None
         except (OSError, RuntimeError, aiosqlite.Error):
             self.logger.exception("Failed to fetch %s file", content_type)
             _ = await self.edit_message(
