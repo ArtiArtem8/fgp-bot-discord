@@ -366,6 +366,48 @@ async def test_extension_registration() -> None:
         await bot.close()
 
 
+@pytest.mark.parametrize(
+    ("query", "available", "expected"),
+    [
+        ("m", True, "m"),
+        ("M!!!", True, "m"),
+        ("TAGS", True, "t"),
+        ("tgas", True, "t"),
+        ("", True, None),
+        ("!!!", True, None),
+        ("zzzz", True, None),
+        ("m", False, None),
+    ],
+)
+async def test_prefix_suggestion_matching(
+    *,
+    query: str,
+    available: bool,
+    expected: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Suggestions normalize input, tolerate typos and reject empty or weak matches."""
+    bot = local_bot()
+    bot.get_prefix = AsyncMock(return_value="!fgp")
+    monkeypatch.setattr(
+        bot.tree,
+        "get_commands",
+        lambda: [LocalCog.meme, ApiCog.tags] if available else [],
+    )
+    reply = AsyncMock()
+    message = double(
+        discord.Message,
+        content=f"!fgp {query}",
+        author=double(discord.User, bot=False),
+        reply=reply,
+    )
+    await PrefixBlockerCog(bot).on_message(message)
+    response = "Префиксы убраны; воспользуйтесь слэш-командами."
+    if expected is not None:
+        response += f" (возможно вы имели в виду `/{expected}`)"
+    reply.assert_awaited_once_with(response, mention_author=False, delete_after=30)
+
+
 @pytest.mark.parametrize("database_error", [False, True])
 async def test_remove_does_not_report_false_success(
     *,

@@ -1,6 +1,6 @@
 [project]
 name = "fgp-bot-discord"
-version = "0.1.0"
+version = "0.2.0"
 description = "Discord bot 'file manager' for personal uses."
 authors = [
     { name = "ArtiArtem", email = "ArtiArtem8@users.noreply.github.com" },
@@ -13,9 +13,9 @@ dependencies = [
     "aiosqlite>=0.21.0",
     "discord-py>=2.5.2",
     "dotenv>=0.9.9",
-    "fuzzywuzzy>=0.18.0",
     "pillow>=11.2.1",
     "pydantic>=2.11.4",
+    "rapidfuzz>=3.14.6",
 ]
 
 [tool.pytest.ini_options]
@@ -53,7 +53,12 @@ exclude = [
     ".vscode",
     "site-packages",
 ]
-extend-exclude = ["cogs/reshalo_cog.py", "cogs/reshalo_cog_multimodal.py", "core/models/weather.py", "core/repositories/weather_repository.py"]
+extend-exclude = [
+    "cogs/reshalo_cog.py",
+    "cogs/reshalo_cog_multimodal.py",
+    "core/models/weather.py",
+    "core/repositories/weather_repository.py",
+]
 line-length = 88
 indent-width = 4
 target-version = "py312"
@@ -87,11 +92,20 @@ docstring-code-format = true
 docstring-code-line-length = "dynamic"
 
 [tool.basedpyright]
-stubPath = "typings"
 pythonVersion = "3.12"
 
 include = ["main.py", "config.py", "cogs", "core", "utils", "tests", "tools"]
-exclude = ["data", "docs", "htmlcov", ".venv", "**/__pycache__", "cogs/reshalo_cog.py", "cogs/reshalo_cog_multimodal.py", "core/models/weather.py", "core/repositories/weather_repository.py"]
+exclude = [
+    "data",
+    "docs",
+    "htmlcov",
+    ".venv",
+    "**/__pycache__",
+    "cogs/reshalo_cog.py",
+    "cogs/reshalo_cog_multimodal.py",
+    "core/models/weather.py",
+    "core/repositories/weather_repository.py",
+]
 
 typeCheckingMode = "all"
 
@@ -100,17 +114,26 @@ all = "error"
 
 [tool.ty.environment]
 python-version = "3.12"
-extra-paths = ["typings"]
 
 [tool.ty.src]
 include = ["main.py", "config.py", "core", "cogs", "utils", "tests", "tools"]
-exclude = ["cogs/reshalo_cog.py", "cogs/reshalo_cog_multimodal.py", "core/models/weather.py", "core/repositories/weather_repository.py"]
+exclude = [
+    "cogs/reshalo_cog.py",
+    "cogs/reshalo_cog_multimodal.py",
+    "core/models/weather.py",
+    "core/repositories/weather_repository.py",
+]
 
 [tool.coverage.run]
 branch = true
 source = ["main", "config", "core", "cogs", "utils"]
 # Unfinished local features are not part of the committed application.
-omit = ["*/reshalo_cog.py", "*/reshalo_cog_multimodal.py", "*/models/weather.py", "*/repositories/weather_repository.py"]
+omit = [
+    "*/reshalo_cog.py",
+    "*/reshalo_cog_multimodal.py",
+    "*/models/weather.py",
+    "*/repositories/weather_repository.py",
+]
 
 [tool.coverage.report]
 show_missing = true
@@ -119,10 +142,16 @@ fail_under = 90
 [tool.vulture]
 min_confidence = 60
 # These decorators register callables with Discord, pytest, or Pydantic.
-ignore_decorators = ["@pytest.fixture", "@pytest_asyncio.fixture", "@ui.button", "@field_validator"]
+ignore_decorators = [
+    "@pytest.fixture",
+    "@pytest_asyncio.fixture",
+    "@ui.button",
+    "@field_validator",
+]
 ignore_names = [
     # Third-party descriptors, mock configuration, pytest hook, callable protocol.
-    "row_factory", "style", "side_effect", "return_value", "pytest_terminal_summary", "__call__",
+    "row_factory", "style", "side_effect", "return_value",
+    "pytest_terminal_summary", "__call__",
     # Enum members are iterated by Discord to construct slash-command choices.
     "ARTIST", "COPYRIGHT", "CHARACTER", "SPECIES", "META", "LORE",
     "QUESTIONABLE", "EXPLICIT", "JPG", "GIF", "WEBM", "RANDOM",

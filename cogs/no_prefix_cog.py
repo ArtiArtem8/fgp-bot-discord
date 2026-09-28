@@ -17,7 +17,7 @@ import logging
 
 from discord import HTTPException, Message
 from discord.ext import commands
-from fuzzywuzzy.process import extractOne
+from rapidfuzz import process, utils
 
 
 class PrefixBlockerCog(commands.Cog):
@@ -59,10 +59,13 @@ class PrefixBlockerCog(commands.Cog):
 
         suggestion = None
         if slash_commands:
-            best_match = extractOne(raw_content, slash_commands)
-
-            threshold = 25
-            if best_match and best_match[1] >= threshold:
+            best_match = process.extractOne(
+                raw_content,
+                slash_commands,
+                processor=utils.default_process,
+                score_cutoff=25,
+            )
+            if best_match is not None:
                 suggestion = best_match[0]
 
         response = "Префиксы убраны; воспользуйтесь слэш-командами."
