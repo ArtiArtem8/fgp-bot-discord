@@ -1,10 +1,12 @@
 """Discord cog providing API-based commands for interacting with booru-like service."""
 
+from __future__ import annotations
+
 import contextlib
 import io
 import logging
 import secrets
-from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import aiohttp
 import aiohttp.client_exceptions
@@ -20,10 +22,14 @@ from core.discord_interaction_utils import (
     log_command_invocation,
 )
 from core.exceptions import APIError, FileTooLargeError
-from core.models import MediaContent
 from core.models.enums import Category, DateRange, FileType, Rating, SortOrder
 from core.services.recent_media import RecentMedia
-from main import FGPBot
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from core.models import MediaContent
+    from main import FGPBot
 
 logger = logging.getLogger(__name__)
 

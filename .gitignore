@@ -19,3 +19,5 @@ data/
 # Temporary files
 __doc_cache__/
 .coverage
+coverage.xml
+quality.log

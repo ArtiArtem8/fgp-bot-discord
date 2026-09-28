@@ -11,9 +11,11 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 from utils import get_file_size
+from utils.media_limits import media_work_slot
 
 logger = logging.getLogger(__name__)
 MEDIA_TIMEOUT = 300.0
+MAX_IMAGE_PIXELS = 40_000_000
 WEBM_VIDEO_CODECS = frozenset({"libvpx-vp9", "vp9", "libaom-av1", "av1", "vp8"})
 WEBM_AUDIO_CODECS = frozenset({"libopus", "opus", "vorbis"})
 
@@ -154,6 +156,20 @@ async def compress_video(
     audio_codec: str | None = None,
 ) -> Path:
     """Encode two video passes, retaining only a successfully completed output."""
+    async with media_work_slot():
+        return await _encode_video(
+            original_path, target_size, output_container, video_codec, audio_codec
+        )
+
+
+async def _encode_video(
+    original_path: Path,
+    target_size: int,
+    output_container: str | None,
+    video_codec: str | None,
+    audio_codec: str | None,
+) -> Path:
+    """Run both passes within the caller's shared capacity and total deadline."""
     duration = await get_video_duration(original_path)
     if duration is None:
         msg = f"Could not get duration for {original_path}"
@@ -210,6 +226,12 @@ async def compress_video(
 
 async def compress_image(input_path: Path, target_size: int) -> Path:
     """Compress a supported image; callers enforce the final upload limit."""
+    async with media_work_slot():
+        return await _encode_image(input_path, target_size)
+
+
+async def _encode_image(input_path: Path, target_size: int) -> Path:
+    """Dispatch image formats within one budget for every attempt."""
     if target_size <= 0:
         msg = "target_size must be positive"
         raise ValueError(msg)
@@ -257,6 +279,9 @@ async def compress_gif(input_path: Path, target_size: int) -> Path:
 def _compress_pillow(input_path: Path, output: Path, target_size: int) -> None:
     """Own Pillow images and all blocking conversion work within one worker."""
     with Image.open(input_path) as original:
+        if original.width * original.height > MAX_IMAGE_PIXELS:
+            msg = "Image exceeds the supported pixel count"
+            raise ValueError(msg)
         if getattr(original, "is_animated", False):
             msg = "Animated PNG compression is not supported; original preserved"
             raise ValueError(msg)

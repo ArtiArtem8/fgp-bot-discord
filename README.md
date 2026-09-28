@@ -15,14 +15,25 @@ The media API also requires `MEDIA_USERNAME`, `MEDIA_API_KEY`, `MEDIA_USER_AGENT
 and `MEDIA_BASE_URL`. Startup validates settings and creates the data directories;
 importing modules does not start the bot or create storage.
 
-Media conversions require FFmpeg/ffprobe and gifsicle on PATH. Tests mock their
-external boundary and exercise Pillow and subprocess lifecycle separately.
+Media conversions require FFmpeg/ffprobe and gifsicle on PATH. Check executable
+versions and supported codecs before starting:
+
+```console
+uv run --locked python -m tools.preflight
+```
+
+Native tests encode small MKV, MP4 and WebM fixtures with the actual FFmpeg tools.
+Pillow tests check all EXIF orientations and explicitly reject APNG compression;
+an APNG within the upload limit is sent unchanged.
 
 ## Checks
 
 ```console
 uv sync --locked
 uv run --locked python tools/check_quality.py
+uv run --locked python tools/check_quality.py --lane static
+uv run --locked python tools/check_quality.py --lane media
+uv run --locked python tools/check_quality.py --lane benchmark
 ```
 
 The runner also works directly with an existing virtual environment's Python.
@@ -30,8 +41,11 @@ It uses that environment's installed tools and checks dependency consistency,
 Ruff formatting and lint, basedpyright `all`, ty with all rules as errors,
 Pylint (10.0), complexipy (maximum 15), reviewed Vulture findings, pytest with
 branch coverage (minimum 90%), and `uv audit --locked`.
-The eight storage benchmarks run separately without coverage instrumentation,
-so tracing overhead does not change their measured performance.
+The default lane runs static checks, regression tests with coverage, and the
+dependency audit. `static` omits tests; `media` runs the real encoder fixtures.
+The eight storage benchmarks require the explicit `benchmark` lane and run without
+coverage instrumentation. Use focused pytest selections for ordinary scoped fixes.
+The minimum supported uv version is declared in `pyproject.toml`; CI pins 0.11.18.
 Coverage includes production modules that tests never import. The percentage
 combines statements and branches; it is not a separate branch-only percentage.
 
@@ -74,6 +88,62 @@ catch up; a configured matrix is not evidence of a successful CI run.
   per request. Preparation failure is reported separately from an empty library.
 - Compression owns its temporary and reserved output paths until metadata is
   complete. Cancellation waits for active finalization before removing its output.
+- `/a` defers privately and every confirmation is restricted to its initiating
+  user. Oversized delivery offers compression or cancellation; there is no button
+  promising to bypass the configured 10 MiB upload ceiling. Upload input is limited
+  to 100 MiB before reading the attachment and checked again after download.
+- Pending uploads live under `data/.fgp-staging`, outside scanned categories.
+  Publication and scanning are coordinated; cancellation cannot turn an unconfirmed
+  upload into library content. A process crash can leave staging files: inspect
+  them while the bot is stopped before removing or recovering them.
+- `/u` hashes existing paths too, so same-size content replacements get a new
+  identity. Their old conversion and usage do not transfer to different content.
+  Existing duplicate content retains its canonical record and usage.
+- Ready candidates are checked on disk. A missing original can use a live
+  conversion; missing/oversized conversions can be regenerated. A temporarily
+  unavailable root retains its metadata.
+- Conversion publication has one owner per source file and shares coordination
+  with deletion. On a failed/ambiguous database write, cleanup checks stored path
+  references before deleting an output. If SQLite cannot be read, the output is
+  retained for recovery rather than risking deletion of committed content.
+- Local and API encoders share two slots and a 300-second total budget, including
+  waiting and all encoding attempts. Cancellation still waits for active native
+  filesystem/Pillow work to finish safely. Static image conversion rejects more
+  than 40 million pixels. Logs rotate at 10 MiB with three backups.
+- `/e` starts with a private status; the media is a separate public followup.
+  The configured media API is trusted to provide CDN URLs. Direct downloads require
+  absolute HTTPS URLs without embedded credentials; this is not a CDN host allowlist.
+  API credentials are sent only to the configured API origin, never another CDN.
+
+## Schema and backups
+
+Migration `0004_file_invariants.sql` rebuilds file metadata and usage as STRICT
+tables with range, category, timestamp and complete-conversion checks. Version 3
+is reserved for the local weather draft. Existing migrations are unchanged.
+Invalid legacy rows abort migration; the previous tables and data remain intact.
+A newer unsupported schema is rejected before changing SQLite pragmas.
+
+Domain models validate assignment and hold conversions as one immutable object.
+SQLite text paths and timestamps are parsed in the repository. The legacy JSON
+usage snapshot is preserved in storage but is no longer exposed as live usage.
+New files use SHA-256; bounded ASCII content identifiers remain accepted for
+compatibility with the existing repository interface. External media IDs/hashes
+have their own API model and are never treated as local SHA-256 values.
+
+```console
+uv run --locked python -m tools.backup_database data/file.db backups/file-2026-09-29.db
+```
+
+Create the destination directory first. This command opens the source read-only,
+uses SQLite's backup API (including committed WAL data), checks integrity and
+foreign keys, and refuses to overwrite an existing destination.
+
+For a complete recoverable snapshot, stop the bot and archive this backup together
+with `data/memes`, `data/private` and `data/converted`. To restore, keep the bot
+stopped, retain the current data directory as a rollback copy, and restore the
+database and media into an empty data directory. Do not mix old WAL/SHM files with
+a restored database. Verify on a separate copy before replacing live data.
+
 
 Discord and SQLite do not share a transaction. A process crash or ambiguous
 network timeout during upload cannot provide an exactly-once delivery guarantee.

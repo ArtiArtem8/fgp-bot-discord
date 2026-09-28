@@ -18,8 +18,8 @@ from weakref import WeakValueDictionary
 
 import discord
 
-from config import CATEGORY_MAP, CONVERTED_DIR, MAX_FILE_SIZE
-from core.exceptions import NoReadyFileError
+from config import CATEGORY_MAP, CONVERTED_DIR, MAX_FILE_SIZE, MAX_UPLOAD_SIZE
+from core.exceptions import FileTooLargeError, NoReadyFileError
 from core.models import FileRecord
 from core.repositories import FileRepository
 from core.services.file_variants import available_file_path
@@ -320,12 +320,17 @@ class FileManager:
             msg = f"Invalid category: {category}"
             raise ValueError(msg)
 
+        if attachment.size > MAX_UPLOAD_SIZE:
+            raise FileTooLargeError(attachment.size, MAX_UPLOAD_SIZE)
+
         filename = Path(attachment.filename or secrets.token_urlsafe(16)).name
         if not filename:
             filename = secrets.token_urlsafe(16)
 
         async with asyncio.timeout(30):
             data = await attachment.read()
+        if len(data) > MAX_UPLOAD_SIZE:
+            raise FileTooLargeError(len(data), MAX_UPLOAD_SIZE)
         task = asyncio.create_task(
             self._stage_upload(data, filename, category, target_dir)
         )

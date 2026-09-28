@@ -28,6 +28,7 @@ markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     "benchmark: marks tests as performance benchmarks",
     "integration: marks tests as integration tests",
+    "native_media: encodes and probes real files with FFmpeg",
 ]
 filterwarnings = ["ignore::DeprecationWarning:discord.player"]
 
@@ -45,6 +46,9 @@ dev = [
     "types-aiofiles>=25.1.0.20260518",
     "vulture>=2.16",
 ]
+
+[tool.uv]
+required-version = ">=0.11.18"
 
 [tool.ruff]
 exclude = [
@@ -162,4 +166,6 @@ ignore_names = [
     "DURATION", "DURATION_ASC", "DAY", "MONTH", "YEAR", "DECADE",
     # Pydantic fields retain the API and legacy persistence schema.
     "send_count", "last_sent", "content_id", "sample_url", "preview_url", "tag_id",
+    # Pydantic reads this class attribute to enforce runtime validation policy.
+    "model_config",
 ]

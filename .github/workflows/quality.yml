@@ -15,13 +15,23 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
         with:
           version: "0.11.18"
           python-version: "3.12"
       - run: uv sync --locked
-      - run: uv run --locked python tools/check_quality.py
+      - shell: bash
+        run: |
+          set -o pipefail
+          uv run --locked python tools/check_quality.py 2>&1 | tee quality.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: quality-${{ matrix.os }}
+          path: |
+            quality.log
+            coverage.xml
 
   compatibility:
     runs-on: ${{ matrix.os }}
@@ -32,10 +42,30 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python: ["3.13", "3.14", "3.15"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
         with:
           version: "0.11.18"
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
       - run: uv run --locked pytest -m "not benchmark" --cov --cov-report=term:skip-covered
+
+  native-media:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.11.18"
+          python-version: "3.12"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - if: runner.os == 'Windows'
+        run: choco install ffmpeg --yes --no-progress
+      - run: uv sync --locked
+      - run: uv run --locked python -c "import shutil; assert shutil.which('ffmpeg') and shutil.which('ffprobe')"
+      - run: uv run --locked python tools/check_quality.py --lane media

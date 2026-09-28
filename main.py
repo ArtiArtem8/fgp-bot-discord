@@ -37,7 +37,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("FGPBot")
 
-intents = Intents.all()
+intents = Intents.none()
+intents.guilds = True
+intents.guild_messages = True
+intents.dm_messages = True
+intents.message_content = True
+intents.emojis_and_stickers = True
 DEFAULT_EXTENSIONS = (
     "cogs.local_cog",
     "cogs.api_cog",

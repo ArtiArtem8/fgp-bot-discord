@@ -1,5 +1,6 @@
 """Run every project quality gate using tools from the current Python environment."""
 
+import argparse
 import os
 import shutil
 import subprocess
@@ -42,10 +43,14 @@ def source_files() -> list[str]:
     return paths
 
 
-def quality_commands() -> list[list[str]]:
+def quality_commands(lane: str = "regression") -> list[list[str]]:
     """Build the complete, reproducible check list without altering the environment."""
     sources = source_files()
-    return [
+    if lane == "benchmark":
+        return [[sys.executable, "-m", "pytest", "-m", "benchmark"]]
+    if lane == "media":
+        return [[sys.executable, "-m", "pytest", "-m", "native_media"]]
+    commands = [
         [executable("uv"), "pip", "check", "--python", sys.executable],
         [executable("ruff"), "format", "--check", "."],
         [executable("ruff"), "check", "."],
@@ -60,25 +65,45 @@ def quality_commands() -> list[list[str]]:
             "--failed",
         ],
         [executable("vulture"), *sources],
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-m",
-            "not benchmark",
-            "--cov",
-            "--cov-report=term:skip-covered",
-        ],
-        # Coverage tracing changes measured timings; benchmarks run uninstrumented.
-        [sys.executable, "-m", "pytest", "-m", "benchmark"],
-        [executable("uv"), "audit", "--locked"],
     ]
+    if lane != "static":
+        commands.append(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-m",
+                "not benchmark",
+                "--cov",
+                "--cov-report=term:skip-covered",
+                "--cov-report=xml:coverage.xml",
+            ]
+        )
+    commands.append([executable("uv"), "audit", "--locked"])
+    return commands
+
+
+# Argparse populates this typed boundary record; it has no behavioral methods.
+# pylint: disable-next=too-few-public-methods
+class QualityArguments(argparse.Namespace):
+    """Typed selected lane, constrained by argparse's choices."""
+
+    lane: str = "regression"
 
 
 def main() -> int:
     """Run all gates and return failure if any gate fails."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    _ = parser.add_argument(
+        "--lane",
+        choices=("static", "regression", "media", "benchmark"),
+        default="regression",
+    )
+    arguments = QualityArguments()
+    _ = parser.parse_args(namespace=arguments)
+    lane = arguments.lane
     failed: list[str] = []
-    for command in quality_commands():
+    for command in quality_commands(lane):
         _ = sys.stdout.write(
             f"\nRunning {Path(command[0]).name} {' '.join(command[1:3])}\n"
         )

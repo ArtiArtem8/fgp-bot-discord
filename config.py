@@ -8,6 +8,7 @@ DISCORD_BOT_PREFIX = "!fgp"
 ROOT_DIR = Path(__file__).parent
 REACT_CHANCE = 160
 MAX_FILE_SIZE = 10 * 1024 * 1024
+MAX_UPLOAD_SIZE = 100 * 1024 * 1024
 DATA_DIR = ROOT_DIR / "data"
 DATABASE_FILE = DATA_DIR / "file.db"
 MEME_DIR = DATA_DIR / "memes"
@@ -79,7 +80,9 @@ def logging_config(settings: Settings) -> dict[str, object]:
         },
         "handlers": {
             "file_handler": {
-                "class": "logging.FileHandler",
+                "class": "logging.handlers.RotatingFileHandler",
+                "maxBytes": 10 * 1024 * 1024,
+                "backupCount": 3,
                 "encoding": "utf-8",
                 "formatter": "detailed",
                 "mode": "a",

@@ -11,6 +11,7 @@ import aiofiles
 
 from config import MAX_FILE_SIZE, TEMP_DIR
 from core.exceptions import FileTooLargeError
+from utils.async_file_utils import write_to_file_exclusive
 from utils.compress_utils import compress_image, compress_video
 
 logger = logging.getLogger(__name__)
@@ -123,13 +124,7 @@ class ApiCompressor:
         temp_name = f"{uuid.uuid4()}{suffix}"
         temp_path = self._config.temp_dir / temp_name
 
-        try:
-            async with aiofiles.open(temp_path, "xb") as f:
-                _ = await f.write(data)
-        except BaseException:
-            await self._cleanup_file(temp_path)
-            raise
-
+        await write_to_file_exclusive(temp_path, data)
         return temp_path
 
     async def _compress_file(self, path: Path) -> Path:

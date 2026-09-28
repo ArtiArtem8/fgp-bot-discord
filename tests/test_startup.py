@@ -22,6 +22,18 @@ from main import FGPBot
 from tests.doubles import InteractionHarness, double
 
 
+def test_only_required_gateway_intents_are_requested() -> None:
+    """Slash commands, message listeners and emoji caches retain their event inputs."""
+    assert main.intents.guilds
+    assert main.intents.guild_messages
+    assert main.intents.dm_messages
+    assert main.intents.message_content
+    assert main.intents.emojis_and_stickers
+    assert not main.intents.members
+    assert not main.intents.presences
+    assert not main.intents.voice_states
+
+
 @pytest.mark.parametrize("acknowledged", [True, False])
 async def test_command_errors_resolve_pending_interactions(
     *, acknowledged: bool

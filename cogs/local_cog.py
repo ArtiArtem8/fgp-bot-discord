@@ -4,7 +4,10 @@ This module keeps command handlers focused and delegates delivery logic to the
 local delivery service and view classes.
 """
 
+from __future__ import annotations
+
 import logging
+from typing import TYPE_CHECKING
 
 import aiosqlite
 import discord
@@ -22,9 +25,12 @@ from core.discord_interaction_utils import (
     get_random_static_emoji,
     log_command_invocation,
 )
-from core.models import FileRecord
+from core.exceptions import FileTooLargeError
 from core.services.delivery_service import IdentifierViewFactories, LocalDeliveryService
-from main import FGPBot
+
+if TYPE_CHECKING:
+    from core.models import FileRecord
+    from main import FGPBot
 
 logger = logging.getLogger("LocalCog")
 
@@ -233,6 +239,11 @@ class LocalCog(commands.Cog):
                 file_record,
                 compression_confirmation_factory=CompressionConfirmationView,
             )
+        except FileTooLargeError:
+            if message is not None:
+                _ = await message.edit(
+                    content="Upload exceeds the 100 MiB input limit."
+                )
         except ValueError:
             fail_message = f"Invalid category {category}"
             if not message:

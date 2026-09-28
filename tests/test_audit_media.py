@@ -7,9 +7,11 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageOps
 
+from utils import compress_utils, media_limits
 from utils.compress_utils import compress_image, compress_video, run_media_command
 
 
+@pytest.mark.native_media
 @pytest.mark.parametrize("container", ["mkv", "mp4", "webm"])
 async def test_real_video_containers(*, tmp_path: Path, container: str) -> None:
     """Supported suffixes produce streams that the real ffprobe can read."""
@@ -88,4 +90,73 @@ async def test_apng_is_not_silently_flattened(*, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Animated PNG"):
         _ = await compress_image(source, 100_000)
     assert source.read_bytes() == original
+    assert await asyncio.to_thread(lambda: list(tmp_path.iterdir())) == [source]
+
+
+async def test_encoder_capacity_is_shared(*, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Requests share encoder capacity and release it on cancellation."""
+    active = 0
+    peak = 0
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def encode(source: Path, _target: int) -> Path:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        if active == 2:
+            entered.set()
+        try:
+            _ = await release.wait()
+            return source
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(compress_utils, "compress_jpeg", encode)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(compress_image(Path("a.jpg"), 1))
+        _ = tasks.create_task(compress_image(Path("b.jpg"), 1))
+        _ = await entered.wait()
+        _ = tasks.create_task(compress_image(Path("c.jpg"), 1))
+        _ = first.cancel()
+        release.set()
+    assert peak == 2
+    assert active == 0
+
+
+async def test_gif_total_budget_cleans_output(
+    *,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The overall deadline interrupts the attempt loop and removes its output."""
+    source = tmp_path / "source.gif"
+    _ = source.write_bytes(b"original")
+    cancelled = asyncio.Event()
+
+    async def blocked_command(_command: list[str]) -> bytes:
+        try:
+            await asyncio.Future[None]()
+        finally:
+            cancelled.set()
+        return b""
+
+    monkeypatch.setattr(media_limits, "ENCODING_DEADLINE", 0.1)
+    monkeypatch.setattr(compress_utils, "run_media_command", blocked_command)
+    with pytest.raises(TimeoutError):
+        _ = await compress_image(source, 1)
+    assert cancelled.is_set()
+    assert await asyncio.to_thread(lambda: list(tmp_path.iterdir())) == [source]
+
+
+async def test_image_pixel_limit(
+    *, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pixel ceiling rejects decoding without leaving a reserved output."""
+    source = tmp_path / "large.png"
+    with Image.new("RGB", (16, 16)) as image:
+        image.save(source)
+    monkeypatch.setattr(compress_utils, "MAX_IMAGE_PIXELS", 100)
+    with pytest.raises(ValueError, match="pixel count"):
+        _ = await compress_image(source, 1000)
     assert await asyncio.to_thread(lambda: list(tmp_path.iterdir())) == [source]

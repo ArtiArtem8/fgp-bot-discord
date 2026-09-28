@@ -48,6 +48,8 @@ def double[T](spec: type[T], **attributes: object) -> T:
     concrete return values for operations they exercise; this is not data parsing.
     """
     result: object = MagicMock(spec=spec)
+    if spec is discord.Attachment:
+        _ = attributes.setdefault("size", 0)
     for name, value in attributes.items():
         setattr(result, name, value)
     if not isinstance(result, spec):

@@ -87,6 +87,27 @@ async def test_content_tags_and_download(
     assert "Authorization" not in transport.headers[-1]
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///private",
+        "http://example.invalid/image",
+        "https:///missing-host",
+        "https://user:secret@example.invalid/image",
+    ],
+)
+async def test_media_url_policy(
+    *,
+    client: tuple[MediaAPIClient, Transport],
+    url: str,
+) -> None:
+    """Invalid schemes and embedded credentials fail before any network request."""
+    api, transport = client
+    with pytest.raises(APIError, match="absolute HTTPS"):
+        _ = await api.download_file(url)
+    assert transport.headers == []
+
+
 @pytest.mark.parametrize("status", [429, 503])
 async def test_rate_limit_errors_settle_waiters(
     *, client: tuple[MediaAPIClient, Transport], status: int

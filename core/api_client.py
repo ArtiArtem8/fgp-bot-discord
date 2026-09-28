@@ -170,16 +170,17 @@ class MediaAPIClient:
     ## Example Usage
     .. code:: python
 
-        async def example_usage():
-            config = APIConfig()
-            client = MediaAPIClient(config)
-
-            results = await client.get_content(
-                tags=["animal", "nature"], rating="s", limit=5
-            )
-
-            for item in results:
-                print(f"Found media ID: {item.content_id}")
+        async def example_usage() -> None:
+            client = MediaAPIClient(APIConfig.from_env())
+            try:
+                results = await client.get_content(
+                    content_params=ContentParams(tags=["animal"], rating=Rating.SAFE),
+                    limit=5,
+                )
+                for item in results.posts:
+                    print(f"Found media ID: {item.content_id}")
+            finally:
+                await client.close()
     """
 
     def __init__(self, config: APIConfig) -> None:
@@ -394,6 +395,14 @@ class MediaAPIClient:
         :raises Exception: If the API request fails or returns an error
         :raises APIError: If the response is not bytes
         """
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+        ):
+            msg = "Media URL must be an absolute HTTPS URL without credentials"
+            raise APIError(msg)
         response = await self._enqueue_url_request(url)
         if not isinstance(response, bytes):
             msg = "Invalid response"
