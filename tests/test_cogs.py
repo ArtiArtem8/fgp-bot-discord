@@ -240,7 +240,7 @@ async def test_remove_file(
         remove_disk.assert_awaited_once_with(sample_file_record)
         remove.assert_not_awaited()
     elif present:
-        remove.assert_awaited_once_with("hash")
+        remove.assert_awaited_once_with(sample_file_record.file_hash)
         remove_disk.assert_not_awaited()
     else:
         remove.assert_not_awaited()

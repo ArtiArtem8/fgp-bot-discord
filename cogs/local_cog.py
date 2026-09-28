@@ -15,7 +15,6 @@ from cogs.views.local_views import (
     CompressionConfirmationView,
     CompressionOptionView,
     FileInfoPaginationView,
-    SendingConfirmationView,
 )
 from config import CATEGORY_MAP, MEME_DIR, PRIVATE_DIR
 from core import is_owner_app
@@ -53,7 +52,6 @@ class LocalCog(commands.Cog):
         self._identifier_view_factories: IdentifierViewFactories = (
             IdentifierViewFactories(
                 compression_option_factory=CompressionOptionView,
-                sending_confirmation_factory=SendingConfirmationView,
             )
         )
         logger.debug("Cog initialized")
@@ -203,12 +201,14 @@ class LocalCog(commands.Cog):
             )
             return
 
-        _ = await interaction.response.defer(thinking=True)
+        _ = await interaction.response.defer(thinking=True, ephemeral=True)
         file_record: FileRecord | None = None
         message = None
 
         try:
-            message = await interaction.followup.send("Downloading file...", wait=True)
+            message = await interaction.followup.send(
+                "Downloading file...", wait=True, ephemeral=True
+            )
             file_record = await self.bot.file_manager.download_file(file, category)
 
             existing = await self.bot.file_manager.get_file_record_by_hash(
@@ -239,9 +239,9 @@ class LocalCog(commands.Cog):
                 await interaction.followup.send(fail_message)
                 return
             _ = await message.edit(content=fail_message)
-        except (OSError, RuntimeError, aiosqlite.Error, discord.HTTPException) as error:
+        except (OSError, RuntimeError, aiosqlite.Error, discord.HTTPException):
             logger.exception("File add failed")
-            fail_message = f"Failed to add file: {error!s}"
+            fail_message = "Failed to add file. See the bot log for details."
             if not message:
                 await interaction.followup.send(fail_message)
                 return
@@ -297,7 +297,7 @@ class LocalCog(commands.Cog):
                 response_message = f"Removed file `{file_hash}` and its stored copies."
             else:
                 deleted = await self.bot.file_manager.db.delete_file_record_by_hash(
-                    file_hash
+                    file_record.file_hash
                 )
                 response_message = (
                     f"Removed file record for `{file_hash}` from database."
@@ -310,11 +310,11 @@ class LocalCog(commands.Cog):
                 )
 
             _ = await self.delivery.edit_message(message, content=response_message)
-        except (OSError, RuntimeError, aiosqlite.Error, discord.HTTPException) as error:
+        except (OSError, RuntimeError, aiosqlite.Error, discord.HTTPException):
             logger.exception("Failed to remove file")
             _ = await self.delivery.edit_message(
                 message,
-                content=f"Failed to remove file: {error!s}",
+                content="Failed to remove file. See the bot log for details.",
             )
 
     @app_commands.command(name="i", description="Show database info or file details")
@@ -356,7 +356,7 @@ class LocalCog(commands.Cog):
     async def update(self, interaction: Interaction) -> None:
         """Update file manager by scanning for new and stale files."""
         self._log_command(interaction)
-        _ = await interaction.response.defer(thinking=True)
+        _ = await interaction.response.defer(thinking=True, ephemeral=True)
         await self.bot.file_manager.load_all_files()
         await interaction.followup.send("Updated file_manager")
 

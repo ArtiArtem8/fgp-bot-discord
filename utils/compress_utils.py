@@ -8,7 +8,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from utils import get_file_size
 
@@ -103,6 +103,9 @@ def _video_encoding(
     effective_container = (
         container or ("webm" if effective_video in WEBM_VIDEO_CODECS else "mp4")
     ).lower()
+    if effective_container not in {"mp4", "webm", "mkv", "avi", "mov"}:
+        msg = f"Unsupported output container: {effective_container}"
+        raise ValueError(msg)
     if effective_container == "webm":
         if effective_video not in WEBM_VIDEO_CODECS:
             effective_video = "libvpx-vp9"
@@ -195,7 +198,7 @@ async def compress_video(
                     "-b:a",
                     f"{max(int(audio_bps / 1000), 8)}k",
                     "-f",
-                    container,
+                    "matroska" if container == "mkv" else container,
                     str(output),
                 ]
             )
@@ -254,6 +257,11 @@ async def compress_gif(input_path: Path, target_size: int) -> Path:
 def _compress_pillow(input_path: Path, output: Path, target_size: int) -> None:
     """Own Pillow images and all blocking conversion work within one worker."""
     with Image.open(input_path) as original:
+        if getattr(original, "is_animated", False):
+            msg = "Animated PNG compression is not supported; original preserved"
+            raise ValueError(msg)
+        # Apply orientation to pixels before deliberately stripping metadata.
+        ImageOps.exif_transpose(original, in_place=True)
         if input_path.suffix.lower() in {".jpg", ".jpeg"}:
             for quality in (75, 65, 55, 45, 35, 25, 15, 10):
                 original.save(output, "JPEG", quality=quality, optimize=True)

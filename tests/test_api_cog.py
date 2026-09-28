@@ -70,13 +70,55 @@ async def test_no_results_remain_ephemeral(*, api_cog: ApiCog) -> None:
     harness.channel_send.assert_not_awaited()
 
 
+@pytest.mark.parametrize("has_posts", [False, True])
+async def test_deferred_visibility_contract(
+    *,
+    api_cog: ApiCog,
+    single_post: ContentResponse,
+    monkeypatch: pytest.MonkeyPatch,
+    has_posts: bool,
+) -> None:
+    """The first followup inherits defer privacy; media uses a new public message."""
+    harness = InteractionHarness()
+    initial_private: bool | None = None
+    responses: list[tuple[bool, bool]] = []
+
+    async def defer(*, thinking: bool, ephemeral: bool = False) -> None:
+        nonlocal initial_private
+        assert thinking
+        initial_private = ephemeral
+
+    async def followup(
+        *,
+        content: str = "",
+        ephemeral: bool = False,
+        file: discord.File | None = None,
+    ) -> None:
+        assert initial_private is not None
+        assert content or file is not None
+        private = initial_private if not responses else ephemeral
+        responses.append((private, file is not None))
+
+    harness.defer.side_effect = defer
+    harness.followup.side_effect = followup
+    monkeypatch.setattr(
+        api_cog.bot.api_client,
+        "get_content",
+        AsyncMock(return_value=single_post if has_posts else ContentResponse(posts=[])),
+    )
+    await invoke_posts(api_cog, harness.interaction)
+    assert responses == (
+        [(True, False), (False, True)] if has_posts else [(True, False)]
+    )
+
+
 async def test_failed_defer_does_not_lock_user(*, api_cog: ApiCog) -> None:
     """A subsequent request is accepted after defer fails."""
     first, second = InteractionHarness(), InteractionHarness()
     first.defer.side_effect = RuntimeError("defer failed")
     await invoke_posts(api_cog, first.interaction)
     await invoke_posts(api_cog, second.interaction)
-    second.defer.assert_awaited_once_with(thinking=True)
+    second.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
     second.respond.assert_not_awaited()
 
 
@@ -172,7 +214,11 @@ async def test_file_retry_has_readable_bytes(
     )
     harness = InteractionHarness()
 
-    async def failed_send(*, file: discord.File) -> None:
+    async def failed_send(
+        *, file: discord.File | None = None, **_kwargs: object
+    ) -> None:
+        if file is None:
+            return
         assert file.fp.read() == b"abc"
         file.close()
         raise expired_error()
@@ -275,7 +321,9 @@ async def test_concurrent_users_cannot_send_same_api_image(
         asyncio.Event(),
     )
 
-    async def upload(*, file: discord.File) -> None:
+    async def upload(*, file: discord.File | None = None, **_kwargs: object) -> None:
+        if file is None:
+            return
         assert file.filename == "abc.png"
         uploading.set()
         _ = await release.wait()
@@ -291,7 +339,8 @@ async def test_concurrent_users_cannot_send_same_api_image(
         _ = tasks.create_task(request_again())
         _ = await second_started.wait()
         release.set()
-    first.followup.assert_awaited_once()
+    assert first.followup.call_args is not None
+    assert "file" in first.followup.call_args.kwargs
     assert second.followup.call_args is not None
     assert "already sent" in str(second.followup.call_args.kwargs["content"])
 
@@ -307,7 +356,7 @@ async def test_failed_media_send_can_be_retried(
         api_cog.bot.api_client, "get_content", AsyncMock(return_value=single_post)
     )
     first, second = InteractionHarness(), InteractionHarness()
-    first.followup.side_effect = [expired_error(), None]
+    first.followup.side_effect = [None, expired_error(), None]
     first.channel_send.side_effect = expired_error()
     await invoke_posts(api_cog, first.interaction)
     await invoke_posts(api_cog, second.interaction)

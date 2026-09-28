@@ -12,7 +12,6 @@ from cogs.views.local_views import (
     CompressionConfirmationView,
     CompressionOptionView,
     FileInfoPaginationView,
-    SendingConfirmationView,
 )
 from core.api_client import MediaAPIClient
 from core.exceptions import APIError
@@ -27,10 +26,7 @@ from tests.doubles import InteractionHarness, double
     [
         ("confirm", "Compress", True),
         ("confirm", "Cancel", False),
-        ("send", "Try to send", True),
-        ("send", "Cancel", False),
         ("options", "Try to Compress", "compress"),
-        ("options", "Send Anyway", "send"),
         ("options", "Cancel", False),
     ],
 )
@@ -43,11 +39,9 @@ async def test_confirmation_callbacks(
 ) -> None:
     """Every decision acknowledges the interaction exactly once and stops waiting."""
     if kind == "confirm":
-        view = CompressionConfirmationView(sample_file_record, 10)
-    elif kind == "send":
-        view = SendingConfirmationView(10)
+        view = CompressionConfirmationView(sample_file_record, 10, 123)
     else:
-        view = CompressionOptionView(10, sample_file_record)
+        view = CompressionOptionView(10, sample_file_record, 123)
     harness = InteractionHarness()
     for item in view.children:
         if isinstance(item, discord.ui.Button) and item.label == label:
@@ -64,7 +58,7 @@ async def test_completed_confirmation_cannot_be_changed(
     *, sample_file_record: FileRecord
 ) -> None:
     """A second queued click cannot replace an action already given to the caller."""
-    view = CompressionConfirmationView(sample_file_record, 10)
+    view = CompressionConfirmationView(sample_file_record, 10, 123)
     first, second = InteractionHarness(), InteractionHarness()
     await view.compress.callback(first.interaction)
     await view.cancel.callback(second.interaction)

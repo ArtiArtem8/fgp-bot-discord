@@ -5,14 +5,12 @@ from .local_views import (
     CompressionConfirmationView,
     CompressionOptionView,
     FileInfoPaginationView,
-    SendingConfirmationView,
 )
 
 __all__ = [
     "CompressionConfirmationView",
     "CompressionOptionView",
     "FileInfoPaginationView",
-    "SendingConfirmationView",
     "TagSearchModal",
     "TagSearchView",
 ]

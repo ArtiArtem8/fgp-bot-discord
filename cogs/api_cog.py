@@ -309,7 +309,7 @@ class ApiCog(commands.Cog):
 
         self._active_users.add(user_id)
         try:
-            _ = await self._defer_response(interaction, thinking=True)
+            _ = await self._defer_response(interaction, thinking=True, ephemeral=True)
             params = ContentParams(
                 tags=tags.split(),
                 rating=rating,
@@ -327,6 +327,11 @@ class ApiCog(commands.Cog):
                     ephemeral=True,
                 )
                 return
+            # Consume the deferred private response before creating a public upload.
+            # Discord inherits the initial visibility for the first followup.
+            _ = await self._send_text_with_fallback(
+                interaction, content="Search completed.", ephemeral=True
+            )
             await self._deliver_random_post(interaction, res.posts)
 
         # The command boundary reports unexpected failures and always releases the user.

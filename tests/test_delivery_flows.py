@@ -244,10 +244,7 @@ async def test_identifier_decisions(
     compress = AsyncMock(return_value=None)
     monkeypatch.setattr(delivery.manager, "compress_file", compress)
 
-    def options(_timeout: float, _record: FileRecord) -> Decision:
-        return Decision(choice=choice)
-
-    def sending(_timeout: float) -> Decision:
+    def options(_timeout: float, _record: FileRecord, _actor: int) -> Decision:
         return Decision(choice=choice)
 
     await delivery.service.send_file_by_identifier(
@@ -255,7 +252,7 @@ async def test_identifier_decisions(
         delivery.message,
         "hash",
         "meme",
-        view_factories=IdentifierViewFactories(options, sending),
+        view_factories=IdentifierViewFactories(options),
     )
     if choice == "compress":
         compress.assert_awaited_once()
@@ -277,7 +274,7 @@ async def test_add_oversized_file_decisions(
     monkeypatch.setattr(delivery.manager, "discard_pending_file", discard)
     monkeypatch.setattr(delivery.manager, "compress_file", AsyncMock(return_value=None))
 
-    def confirm(_record: FileRecord, _timeout: float) -> Decision:
+    def confirm(_record: FileRecord, _timeout: float, _actor: int) -> Decision:
         return Decision(choice=choice)
 
     await delivery.service.add_file_flow(
@@ -306,7 +303,7 @@ async def test_add_small_file(
     monkeypatch.setattr(delivery.manager, "add_file_to_db", add)
     monkeypatch.setattr(delivery.manager, "discard_pending_file", discard)
 
-    def confirm(_record: FileRecord, _timeout: float) -> Decision:
+    def confirm(_record: FileRecord, _timeout: float, _actor: int) -> Decision:
         msg = "Small files must not prompt for compression"
         raise AssertionError(msg)
 
@@ -363,14 +360,11 @@ async def test_successful_compression_flow(
     )
     monkeypatch.setattr(delivery.manager, "db", repository)
 
-    def confirm(_record: FileRecord, _timeout: float) -> Decision:
+    def confirm(_record: FileRecord, _timeout: float, _actor: int) -> Decision:
         return Decision(choice=True)
 
-    def options(_timeout: float, _record: FileRecord) -> Decision:
+    def options(_timeout: float, _record: FileRecord, _actor: int) -> Decision:
         return Decision(choice="compress")
-
-    def sending(_timeout: float) -> Decision:
-        return Decision(choice=True)
 
     if new_file:
         await delivery.service.add_file_flow(
@@ -389,7 +383,7 @@ async def test_successful_compression_flow(
             delivery.message,
             "hash",
             "meme",
-            view_factories=IdentifierViewFactories(options, sending),
+            view_factories=IdentifierViewFactories(options),
         )
         if persists:
             delivery.interaction.channel_send.assert_awaited_once()

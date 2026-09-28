@@ -147,12 +147,11 @@ class CompressionDecisionViewProtocol(Protocol):
 
 
 type CompressionOptionFactory = Callable[
-    [float, FileRecord],
+    [float, FileRecord, int],
     CompressionDecisionViewProtocol,
 ]
-type SendingConfirmationFactory = Callable[[float], CompressionDecisionViewProtocol]
 type CompressionConfirmationFactory = Callable[
-    [FileRecord, float],
+    [FileRecord, float, int],
     CompressionDecisionViewProtocol,
 ]
 type EmojiProvider = Callable[[discord.Guild | None], str]
@@ -163,7 +162,6 @@ class IdentifierViewFactories:
     """View factory bundle for oversized identifier-based delivery flows."""
 
     compression_option_factory: CompressionOptionFactory
-    sending_confirmation_factory: SendingConfirmationFactory
 
 
 class LocalDeliveryService:
@@ -539,15 +537,20 @@ class LocalDeliveryService:
         )
         is_compressible = self.is_compressible_path(file_path)
 
-        if is_compressible:
-            decision_view = view_factories.compression_option_factory(30, file_record)
-            text = (
-                f"File is too large to send ({size_str})\n"
-                "Would you like to try compressing it first?"
+        if not is_compressible:
+            _ = await self.edit_message(
+                message,
+                content=f"File exceeds the limit ({size_str}); cannot compress.",
+                view=None,
             )
-        else:
-            decision_view = view_factories.sending_confirmation_factory(15)
-            text = f"File is too large to send ({size_str})"
+            return
+        decision_view = view_factories.compression_option_factory(
+            30, file_record, interaction.user.id
+        )
+        text = (
+            f"File is too large to send ({size_str})\n"
+            "Would you like to try compressing it first?"
+        )
 
         if not isinstance(decision_view, ui.View):
             msg = "Decision factories must return a Discord View"
@@ -571,7 +574,7 @@ class LocalDeliveryService:
             _ = await self.edit_message(message, content="Cancelled", view=None)
             return
 
-        if is_compressible and decision_view.choice == "compress":
+        if decision_view.choice == "compress":
             await self._handle_compression_flow(
                 interaction,
                 message,
@@ -647,7 +650,9 @@ class LocalDeliveryService:
         """
         if file_record.file_size > MAX_FILE_SIZE:
             timeout = 60
-            confirmation_view = compression_confirmation_factory(file_record, timeout)
+            confirmation_view = compression_confirmation_factory(
+                file_record, timeout, interaction.user.id
+            )
             if not isinstance(confirmation_view, ui.View):
                 msg = "Confirmation factories must return a Discord View"
                 raise TypeError(msg)
@@ -707,9 +712,11 @@ class LocalDeliveryService:
             ValueError,
             aiosqlite.Error,
             discord.HTTPException,
-        ) as error:
+        ):
             self.logger.exception("Failed to add file")
-            await interaction.followup.send(f"Failed to add file: {error!s}")
+            await interaction.followup.send(
+                "Failed to add file. See the bot log for details."
+            )
             await self.bot.file_manager.discard_pending_file(file_record)
 
     async def _handle_compression_flow(
@@ -806,10 +813,10 @@ class LocalDeliveryService:
             ValueError,
             aiosqlite.Error,
             discord.HTTPException,
-        ) as error:
+        ):
             self.logger.exception("Compression flow failed")
             _ = await self.edit_message(
-                message, content=f"Compression failed: {error!s}"
+                message, content="Compression failed. See the bot log for details."
             )
             if is_new_file:
                 await self.bot.file_manager.discard_pending_file(file_record)
