@@ -86,10 +86,11 @@ async def test_download_collision_then_add_and_lookup(
     read = AsyncMock(return_value=b"new")
     attachment = double(discord.Attachment, filename="image.png", read=read)
     record = await manager.download_file(attachment, "meme")
-    assert record.file_path.name == "image_2.png"
+    assert record.file_path.name == "image.png"
     assert existing.read_bytes() == b"keep"
     read.assert_awaited_once()
     assert await manager.add_file_to_db(record) == record
+    assert record.file_path.name == "image_2.png"
     found = await manager.find_file(record.file_hash, "meme")
     assert found is not None
     assert found.file_path == record.file_path
@@ -324,8 +325,10 @@ async def test_ready_file_after_four_large_candidates_is_selected(
         ready.converted_path = tmp_path / "small.png"
         ready.converted_hash = "small"
         ready.converted_size = 10
+        _ = ready.converted_path.write_bytes(b"small")
     else:
         ready.file_size = 10
+        _ = ready.file_path.write_bytes(b"small")
     monkeypatch.setattr(manager.db, "get_unsent_files", AsyncMock(return_value=records))
 
     def retain_order(_records: list[FileRecord]) -> None:
@@ -511,7 +514,7 @@ async def test_partial_disk_delete_can_be_completed_on_retry(
         ),
         "meme",
     )
-    converted = record.file_path.with_name("converted.png")
+    converted = record.file_path.parent.parent / "converted.png"
     _ = converted.write_bytes(b"small")
     record.converted_path, record.converted_hash, record.converted_size = (
         converted,

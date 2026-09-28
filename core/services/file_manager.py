@@ -14,14 +14,15 @@ import secrets
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 import discord
 
 from config import CATEGORY_MAP, CONVERTED_DIR, MAX_FILE_SIZE
 from core.exceptions import NoReadyFileError
 from core.models import FileRecord
-from core.models.file_record import ready_file_path
 from core.repositories import FileRepository
+from core.services.file_variants import available_file_path
 from utils import (
     file_exists,
     get_count_of_files,
@@ -33,6 +34,7 @@ from utils import (
     write_to_file_exclusive,
 )
 from utils.compress_utils import compress_image, compress_video
+from utils.task_utils import finish_owned_task
 
 logger = logging.getLogger("FileManager")
 
@@ -62,6 +64,12 @@ class FileManager:
         """
         self.db: FileRepository = db
         self._mutation_lock: asyncio.Lock = asyncio.Lock()
+        self._file_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._pending_uploads: set[Path] = set()
+
+    def _file_lock(self, file_hash: str) -> asyncio.Lock:
+        """Share coordination for conversion, replacement and deletion of one file."""
+        return self._file_locks.setdefault(file_hash, asyncio.Lock())
 
     @staticmethod
     def _build_candidate_path(
@@ -97,18 +105,19 @@ class FileManager:
         """
         logger.info("Initiating file database synchronization")
 
-        potential_records = await self._collect_potential_records()
-        if not potential_records:
-            logger.info("No new files found for processing")
-            return
+        async with self._mutation_lock:
+            potential_records = await self._collect_potential_records()
+            if not potential_records:
+                logger.info("No new files found for processing")
+                return
 
-        unique_records = self._deduplicate_records(potential_records)
-        existing_hashes = set(await self.db.get_all_file_hashes())
-        final_records = [
-            r for r in unique_records if r.file_hash not in existing_hashes
-        ]
+            unique_records = self._deduplicate_records(potential_records)
+            existing_hashes = set(await self.db.get_all_file_hashes())
+            final_records = [
+                r for r in unique_records if r.file_hash not in existing_hashes
+            ]
 
-        await self._process_final_records(final_records)
+            await self._process_final_records(final_records)
 
     async def _collect_potential_records(self) -> list[FileRecord]:
         """Gather potential new file records from all configured directories.
@@ -154,34 +163,49 @@ class FileManager:
         disk_paths: set[Path] = set()
         async for file_path in get_files(directory):
             disk_paths.add(file_path)
-            if file_path in existing_db_paths:
-                continue
             if self._is_compressed_stem(file_path.stem):
                 logger.debug("Skipping compressed file: %s", file_path)
                 continue
 
-            logger.debug("New file detected: %s", file_path)
-            new_records.append(await self._build_file_record(file_path, category))
+            candidate = await self._build_file_record(file_path, category)
+            if file_path in existing_db_paths:
+                await self._refresh_existing(candidate)
+            else:
+                new_records.append(candidate)
 
-        missing_paths = existing_db_paths - disk_paths
-        for path in missing_paths:
-            rec = await self.db.get_file_record_by_path(path)
-            if await file_exists(path):
-                continue  # double check
-            if rec and rec.converted_path is not None:
-                logger.warning(
-                    "File in database not found on disk, but converted file exists: %s",
-                    path,
-                )
-                continue
-            logger.warning(
-                "File in database not found on disk: %s (Category: %s)",
-                path,
-                category,
-            )
+        for path in existing_db_paths - disk_paths:
+            await self._reconcile_missing(path, category)
+        return new_records
+
+    async def _reconcile_missing(self, path: Path, category: str) -> None:
+        """Remove missing entries only after checking the latest owned conversion."""
+        record = await self.db.get_file_record_by_path(path)
+        if record is None:
+            return
+        async with self._file_lock(record.file_hash):
+            record = await self.db.get_file_record_by_path(path)
+            if record is None or await file_exists(path):
+                return
+            converted = record.converted_path
+            if converted is not None and (
+                await file_exists(converted)
+                or not await asyncio.to_thread(converted.parent.is_dir)
+            ):
+                return
+            logger.warning("Missing media: %s (Category: %s)", path, category)
             _ = await self.db.delete_file_record_by_path(path)
 
-        return new_records
+    async def _refresh_existing(self, candidate: FileRecord) -> None:
+        """Replace changed content with a fresh identity, including same-size edits."""
+        old = await self.db.get_file_record_by_path(candidate.file_path)
+        if old is None or old.file_hash == candidate.file_hash:
+            return
+        async with self._file_lock(old.file_hash):
+            # Conversion may have finished while this scan waited for the file.
+            old = await self.db.get_file_record_by_path(candidate.file_path)
+            await self.db.replace_file_at_path(candidate)
+            if old and old.converted_path is not None:
+                await self._discard_unreferenced(old.converted_path)
 
     def _deduplicate_records(self, records: list[FileRecord]) -> list[FileRecord]:
         """Remove duplicate records based on file hash.
@@ -300,25 +324,34 @@ class FileManager:
         if not filename:
             filename = secrets.token_urlsafe(16)
 
-        stem = Path(filename).stem or secrets.token_urlsafe(16)
-        suffix = Path(filename).suffix
-
         async with asyncio.timeout(30):
             data = await attachment.read()
-        counter = 1
-        while True:
-            dest = self._build_candidate_path(target_dir, stem, suffix, counter)
-            try:
-                logger.debug("Downloading %s to %s", attachment.filename, dest)
-                await write_to_file_exclusive(dest, data)
-            except FileExistsError:
-                counter += 1
-                continue
-            try:
-                return await self._build_file_record(dest, category)
-            except BaseException:
-                await self.try_unlink(dest)
-                raise
+        task = asyncio.create_task(
+            self._stage_upload(data, filename, category, target_dir)
+        )
+        try:
+            return await finish_owned_task(task)
+        except asyncio.CancelledError:
+            if not task.cancelled() and task.exception() is None:
+                await self.discard_pending_file(task.result())
+            raise
+
+    async def _stage_upload(
+        self, data: bytes, filename: str, category: str, target_dir: Path
+    ) -> FileRecord:
+        """Keep unconfirmed files outside discovery until their publication commits."""
+        directory = target_dir.parent / ".fgp-staging" / secrets.token_hex(16)
+        await asyncio.to_thread(directory.mkdir, parents=True)
+        dest = directory / filename
+        self._pending_uploads.add(dest)
+        try:
+            await write_to_file_exclusive(dest, data)
+            return await self._build_file_record(dest, category)
+        except BaseException:
+            await self.try_unlink(dest)
+            self._pending_uploads.discard(dest)
+            await asyncio.to_thread(directory.rmdir)
+            raise
 
     async def compress_file(
         self,
@@ -431,11 +464,14 @@ class FileManager:
             return None
         random.shuffle(records)
         for record in records:
-            if ready_file_path(record, MAX_FILE_SIZE) is not None:
+            if await available_file_path(record, MAX_FILE_SIZE) is not None:
                 return record
         for record in records[:max_attempts]:
             converted = await self.compress_file_into_db(record)
-            if converted and ready_file_path(converted, MAX_FILE_SIZE) is not None:
+            if (
+                converted
+                and await available_file_path(converted, MAX_FILE_SIZE) is not None
+            ):
                 return converted
         raise NoReadyFileError(
             min(len(records), max_attempts),
@@ -464,8 +500,11 @@ class FileManager:
 
         :param FileRecord file_record: The file record to delete
         """
-        async with self._mutation_lock:
-            for path in (file_record.file_path, file_record.converted_path):
+        async with self._mutation_lock, self._file_lock(file_record.file_hash):
+            current = await self.db.get_file_record_by_hash(file_record.file_hash)
+            if current is None:
+                return
+            for path in (current.file_path, current.converted_path):
                 if path is not None:
                     with contextlib.suppress(FileNotFoundError):
                         await remove_file(path)
@@ -473,13 +512,27 @@ class FileManager:
 
     async def discard_pending_file(self, file_record: FileRecord) -> None:
         """Remove unpersisted upload files without deleting an existing duplicate."""
-        stored = await self.db.get_file_record_by_hash(file_record.file_hash)
-        protected: set[Path | None] = (
-            {stored.file_path, stored.converted_path} if stored else set()
-        )
-        for path in (file_record.file_path, file_record.converted_path):
-            if path is not None and path not in protected:
-                await self.try_unlink(path)
+        async with self._mutation_lock:
+            for path in (file_record.file_path, file_record.converted_path):
+                if path is not None:
+                    await self._discard_unreferenced(path)
+            if file_record.file_path in self._pending_uploads:
+                self._pending_uploads.discard(file_record.file_path)
+                await asyncio.to_thread(file_record.file_path.parent.rmdir)
+
+    async def delete_file_metadata(self, file_record: FileRecord) -> bool:
+        """Remove metadata after any pending conversion publication has settled."""
+        async with self._mutation_lock, self._file_lock(file_record.file_hash):
+            return await self.db.delete_file_record_by_hash(file_record.file_hash)
+
+    async def _discard_unreferenced(self, path: Path) -> None:
+        """Reconcile ambiguous commits before deleting an owned output.
+
+        If the database cannot be read, retain the file for recovery rather than
+        risking deletion of a published copy.
+        """
+        if not await self.db.is_path_referenced(path):
+            await self.try_unlink(path)
 
     async def increment_send_count(self, file_hash: str, guild_id: str) -> None:
         """Increase the send count for the file and guild, updating the last sent time.
@@ -532,51 +585,82 @@ class FileManager:
                     await self.try_unlink(file_path)
                 return existing_record
 
-            # Insert into database
-            await self.db.insert_file_record(file_record)
-            logger.info("Added new file to database: %s", file_path)
-            return file_record
+            task = asyncio.create_task(self._publish_upload(file_record))
+            return await finish_owned_task(task)
+
+    async def _publish_upload(self, record: FileRecord) -> FileRecord:
+        """Publish a staged upload; restore staging after a rejected database insert."""
+        staged = record.file_path
+        if staged not in self._pending_uploads:
+            await self.db.insert_file_record(record)
+            return record
+        directory = next(
+            path
+            for path, category in CATEGORY_MAP.items()
+            if category == record.category
+        )
+        counter = 1
+        while True:
+            destination = self._build_candidate_path(
+                directory, staged.stem, staged.suffix, counter
+            )
+            try:
+                await touch_file_exclusive(destination)
+                break
+            except FileExistsError:
+                counter += 1
+        try:
+            _ = await asyncio.to_thread(staged.replace, destination)
+            record.file_path = destination
+            await self.db.insert_file_record(record)
+        except BaseException:
+            if not await self.db.is_path_referenced(destination):
+                if await file_exists(destination) and not await file_exists(staged):
+                    _ = await asyncio.to_thread(destination.replace, staged)
+                else:
+                    await self.try_unlink(destination)
+                record.file_path = staged
+            raise
+        finally:
+            if record.file_path != staged:
+                self._pending_uploads.discard(staged)
+                await asyncio.to_thread(staged.parent.rmdir)
+        return record
 
     async def compress_file_into_db(self, file_record: FileRecord) -> FileRecord | None:
-        """Compress the file if needed and update its database record.
+        """Repair/publish one conversion, coordinating all callers and deletion."""
+        async with self._file_lock(file_record.file_hash):
+            current = await self.db.get_file_record_by_hash(file_record.file_hash)
+            if current is None:
+                return None
+            if await available_file_path(current, MAX_FILE_SIZE) is not None:
+                return current
+            compressed = await self.compress_file(current)
+            if compressed is None:
+                return None
+            task = asyncio.create_task(self._publish_conversion(current, compressed))
+            return await finish_owned_task(task)
 
-        :param FileRecord file_record: The file record to compress
-        :return: Updated file record, or None if compression fails
-        :rtype: FileRecord | None
-        """
-        if file_record.file_size <= MAX_FILE_SIZE:
-            logger.info(
-                "File %s is under the size limit, no need to compress.",
-                file_record.file_path,
+    async def _publish_conversion(
+        self, source: FileRecord, converted: FileRecord
+    ) -> FileRecord | None:
+        """Retain ownership until the database confirms or rejects the new path."""
+        try:
+            result = await self.db.update_converted_file(
+                source.file_hash,
+                converted.file_path,
+                converted.file_hash,
+                converted.file_size,
             )
-            return file_record
-
-        # Skip already compressed files
-        if file_record.converted_path:
-            logger.warning("File already compressed: %s", file_record.file_path)
-            return file_record
-
-        compressed_record = await self.compress_file(file_record)
-        if not compressed_record:
-            return None
-
-        res = await self.db.update_converted_file(
-            file_record.file_hash,
-            compressed_record.file_path,
-            compressed_record.file_hash,
-            compressed_record.file_size,
-        )
-        if not res:
-            logger.error(
-                "Failed to update database with compressed file: %s",
-                file_record.file_path,
-            )
-            return None
-        logger.info(
-            "Updated database with compressed file: %s",
-            compressed_record.file_path,
-        )
-        return res
+        finally:
+            await self._discard_unreferenced(converted.file_path)
+        if (
+            result
+            and source.converted_path
+            and source.converted_path != converted.file_path
+        ):
+            await self._discard_unreferenced(source.converted_path)
+        return result
 
     async def find_file(self, file_id: str, category: str) -> FileRecord | None:
         """Find a file by its identifier and category.

@@ -23,7 +23,7 @@ from discord.utils import format_dt
 from config import MAX_FILE_SIZE
 from core.exceptions import NoReadyFileError
 from core.models import FileRecord
-from core.models.file_record import ready_file_path
+from core.services.file_variants import available_file_path
 from utils import get_file_size
 
 COMPRESSIBLE_SUFFIXES: frozenset[str] = frozenset(
@@ -58,28 +58,11 @@ class MessageEdit(TypedDict, total=False):
     embed: discord.Embed | None
 
 
-# Delivery depends only on this conversion persistence operation.
-# pylint: disable-next=too-few-public-methods
-class FileDatabaseProtocol(Protocol):
-    """Database contract required by local delivery workflows."""
-
-    async def update_converted_file(
-        self,
-        file_hash: str,
-        converted_path: Path,
-        converted_hash: str,
-        converted_size: int,
-    ) -> FileRecord | None:
-        """Persist converted file metadata and return updated record."""
-        ...
-
-
 class FileManagerProtocol(Protocol):
     """File manager contract required by local delivery workflows."""
 
-    @property
-    def db(self) -> FileDatabaseProtocol:
-        """Database adapter used for conversion metadata updates."""
+    async def compress_file_into_db(self, file_record: FileRecord) -> FileRecord | None:
+        """Prepare and publish a stored file's conversion with shared ownership."""
         ...
 
     async def fetch_unsent_file(
@@ -213,24 +196,6 @@ class LocalDeliveryService:
                 return f"{size:.2f} {unit}"
             size /= unit_size
         return f"{size:.2f} EB"
-
-    @staticmethod
-    def is_file_record_within_size_limit(file: FileRecord) -> bool:
-        """Check whether file can be delivered under configured limit.
-
-        :param FileRecord file: File metadata to validate.
-        :return bool: True when selected representation is within limit.
-        """
-        return ready_file_path(file, MAX_FILE_SIZE) is not None
-
-    @staticmethod
-    def _select_delivery_path(file: FileRecord) -> Path:
-        """Select converted path when valid and beneficial, otherwise original path.
-
-        :param FileRecord file: File metadata record.
-        :return Path: Path that should be used for delivery.
-        """
-        return ready_file_path(file, MAX_FILE_SIZE) or file.file_path
 
     @staticmethod
     def _selected_file_hash(file: FileRecord, selected_path: Path) -> str:
@@ -412,7 +377,7 @@ class LocalDeliveryService:
             )
             return None
 
-        return (file, self._select_delivery_path(file))
+        return (file, await available_file_path(file, MAX_FILE_SIZE) or file.file_path)
 
     async def _get_file_by_identifier(
         self,
@@ -436,7 +401,7 @@ class LocalDeliveryService:
                 view=None,
             )
             return None
-        return (file, self._select_delivery_path(file))
+        return (file, await available_file_path(file, MAX_FILE_SIZE) or file.file_path)
 
     async def send_file(
         self,
@@ -527,7 +492,7 @@ class LocalDeliveryService:
         file_record, file_path = file_data
         _ = await self.edit_message(message, content="File Found!")
 
-        if self.is_file_record_within_size_limit(file_record):
+        if await available_file_path(file_record, MAX_FILE_SIZE) is not None:
             file_name = self.build_delivery_filename(file_record, file_path)
             _ = await self.send_file(interaction, message, file_path, file_name)
             return
@@ -737,76 +702,44 @@ class LocalDeliveryService:
         _ = await self.edit_message(message, content="Compressing file...", view=None)
 
         try:
-            compressed_record = await self.bot.file_manager.compress_file(file_record)
-            if not compressed_record:
-                _ = await self.edit_message(message, content="Compression failed")
-                if is_new_file:
-                    await self.bot.file_manager.discard_pending_file(file_record)
-                return
-
-            if is_new_file:
-                # The upload owner must be able to clean both outputs on cancellation.
-                file_record.converted_path = compressed_record.file_path
-                file_record.converted_hash = compressed_record.file_hash
-                file_record.converted_size = compressed_record.file_size
-                final_record = FileRecord(
-                    file_path=file_record.file_path,
-                    file_hash=file_record.file_hash,
-                    file_size=file_record.file_size,
-                    category=file_record.category,
-                    created_at=file_record.created_at,
-                    converted_path=compressed_record.file_path,
-                    converted_hash=compressed_record.file_hash,
-                    converted_size=compressed_record.file_size,
+            if not is_new_file:
+                updated = await self.bot.file_manager.compress_file_into_db(file_record)
+                path = (
+                    await available_file_path(updated, MAX_FILE_SIZE)
+                    if updated
+                    else None
                 )
-
-                inserted_record = await self.bot.file_manager.add_file_to_db(
-                    final_record,
-                )
-                if not inserted_record:
-                    _ = await self.edit_message(
-                        message,
-                        content="Failed to add compressed file",
-                    )
+                if updated is None or path is None:
+                    _ = await self.edit_message(message, content="Compression failed")
                     return
-
-                success_message = (
-                    "Successfully compressed and added file!\n"
-                    + self.format_record_display(inserted_record)
-                )
-                _ = await self.edit_message(message, content=success_message)
-                return
-
-            updated_record = await self.bot.file_manager.db.update_converted_file(
-                file_record.file_hash,
-                compressed_record.file_path,
-                compressed_record.file_hash,
-                compressed_record.file_size,
-            )
-            if not updated_record:
-                _ = await self.edit_message(
-                    message, content="Failed to update file record"
-                )
-                return
-
-            compressed_size = self.human_readable_size(compressed_record.file_size)
-            original_size = self.human_readable_size(file_record.file_size)
-            file_name = self.build_delivery_filename(
-                compressed_record,
-                compressed_record.file_path,
-            )
-
-            success = await self.send_file(
-                interaction,
-                message,
-                compressed_record.file_path,
-                file_name,
-            )
-            if success:
-                _ = await self.edit_message(
+                _ = await self.send_file(
+                    interaction,
                     message,
-                    content=f"Compressed! ({original_size} → {compressed_size})",
+                    path,
+                    self.build_delivery_filename(updated, path),
                 )
+                return
+            compressed_record = await self.bot.file_manager.compress_file(file_record)
+            if compressed_record is None:
+                _ = await self.edit_message(message, content="Compression failed")
+                await self.bot.file_manager.discard_pending_file(file_record)
+                return
+            # The pending upload owns both paths until publication or discard.
+            file_record.converted_path = compressed_record.file_path
+            file_record.converted_hash = compressed_record.file_hash
+            file_record.converted_size = compressed_record.file_size
+            inserted = await self.bot.file_manager.add_file_to_db(file_record)
+            if inserted is None:
+                _ = await self.edit_message(
+                    message, content="Failed to add compressed file"
+                )
+                return
+            _ = await self.edit_message(
+                message,
+                content="Successfully compressed and added file!\n"
+                + self.format_record_display(inserted),
+            )
+
         except (
             OSError,
             RuntimeError,

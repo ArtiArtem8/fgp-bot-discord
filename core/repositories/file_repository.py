@@ -262,6 +262,35 @@ class FileRepository:
                 return None
             return self._row_to_file_record(updated)
 
+    async def replace_file_at_path(self, record: FileRecord) -> None:
+        """Replace changed content atomically, retaining an existing duplicate.
+
+        Deleting the old identity also deletes its usage counters. Conversion and
+        usage never move to different bytes merely because a filename is reused.
+        """
+        values = self._serialize_insert_record(record)
+        async with self.database.transaction_write("replace_file_at_path") as conn:
+            _ = await conn.execute(
+                "DELETE FROM file_tracking WHERE file_path = ? AND file_hash != ?",
+                (str(record.file_path), record.file_hash),
+            )
+            _ = await conn.execute(
+                """INSERT INTO file_tracking
+                (file_hash, file_path, file_size, category, created_at)
+                VALUES (:file_hash, :file_path, :file_size, :category, :created_at)
+                ON CONFLICT(file_hash) DO NOTHING""",
+                values,
+            )
+
+    async def is_path_referenced(self, path: Path) -> bool:
+        """Check ownership before discarding a possibly committed output."""
+        async with self.database.read_cursor() as cursor:
+            _ = await cursor.execute(
+                "SELECT 1 FROM file_tracking WHERE file_path = ? OR converted_path = ?",
+                (str(path), str(path)),
+            )
+            return await cursor.fetchone() is not None
+
     async def delete_file_record_by_hash(self, file_hash: str) -> bool:
         """Delete a file record from the database.
 

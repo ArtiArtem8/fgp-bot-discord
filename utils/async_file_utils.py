@@ -11,6 +11,8 @@ from pathlib import Path
 import aiofiles
 import aiofiles.os as aios
 
+from utils.task_utils import finish_owned_task
+
 DEFAULT_CHUNK_SIZE = 65536
 
 logger = logging.getLogger(__name__)
@@ -54,14 +56,25 @@ async def write_to_file_exclusive(file_path: Path, data: bytes) -> None:
     :param bytes data: The data to write.
     :raises FileExistsError: If the file already exists.
     """
-    async with aiofiles.open(file_path, "xb") as f:
-        try:
-            _ = await f.write(data)
-        except BaseException:
-            await f.close()
-            with contextlib.suppress(FileNotFoundError):
-                await aios.remove(file_path)
-            raise
+    worker = asyncio.create_task(asyncio.to_thread(_write_exclusive, file_path, data))
+    try:
+        await finish_owned_task(worker)
+    except asyncio.CancelledError:
+        if not worker.cancelled() and worker.exception() is None:
+            await asyncio.to_thread(file_path.unlink, missing_ok=True)
+        raise
+
+
+def _write_exclusive(file_path: Path, data: bytes) -> None:
+    """Own open, write and close in one worker; never unlink a failed reservation."""
+    stream = file_path.open("xb")
+    try:
+        with stream:
+            _ = stream.write(data)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            file_path.unlink()
+        raise
 
 
 async def touch_file_exclusive(file_path: Path) -> None:
@@ -70,8 +83,7 @@ async def touch_file_exclusive(file_path: Path) -> None:
     :param Path file_path: The path to create.
     :raises FileExistsError: If the file already exists.
     """
-    async with aiofiles.open(file_path, "xb"):
-        return
+    await write_to_file_exclusive(file_path, b"")
 
 
 async def get_file_size(file_path: Path) -> int:

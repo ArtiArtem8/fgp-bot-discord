@@ -226,7 +226,7 @@ async def test_remove_file(
         AsyncMock(return_value=sample_file_record if present else None),
     )
     remove = AsyncMock(return_value=True)
-    monkeypatch.setattr(bot.file_manager.db, "delete_file_record_by_hash", remove)
+    monkeypatch.setattr(bot.file_manager, "delete_file_metadata", remove)
     remove_disk = AsyncMock()
     monkeypatch.setattr(bot.file_manager, "delete_file_record", remove_disk)
     await invoke(
@@ -240,7 +240,7 @@ async def test_remove_file(
         remove_disk.assert_awaited_once_with(sample_file_record)
         remove.assert_not_awaited()
     elif present:
-        remove.assert_awaited_once_with(sample_file_record.file_hash)
+        remove.assert_awaited_once_with(sample_file_record)
         remove_disk.assert_not_awaited()
     else:
         remove.assert_not_awaited()
@@ -430,7 +430,7 @@ async def test_remove_does_not_report_false_success(
         return_value=False,
         side_effect=aiosqlite.OperationalError("blocked") if database_error else None,
     )
-    monkeypatch.setattr(bot.file_manager.db, "delete_file_record_by_hash", remove)
+    monkeypatch.setattr(bot.file_manager, "delete_file_metadata", remove)
     await invoke(cog.remove_file, cog, harness.interaction, file_hash="hash")
     response = str(edit.call_args)
     assert (

@@ -242,7 +242,7 @@ async def test_identifier_decisions(
         delivery.manager, "find_file", AsyncMock(return_value=sample_file_record)
     )
     compress = AsyncMock(return_value=None)
-    monkeypatch.setattr(delivery.manager, "compress_file", compress)
+    monkeypatch.setattr(delivery.manager, "compress_file_into_db", compress)
 
     def options(_timeout: float, _record: FileRecord, _actor: int) -> Decision:
         return Decision(choice=choice)
@@ -354,11 +354,11 @@ async def test_successful_compression_flow(
         "add_file_to_db",
         AsyncMock(return_value=stored if persists else None),
     )
-    repository = double(
-        FileRepository,
-        update_converted_file=AsyncMock(return_value=stored if persists else None),
+    monkeypatch.setattr(
+        delivery.manager,
+        "compress_file_into_db",
+        AsyncMock(return_value=stored if persists else None),
     )
-    monkeypatch.setattr(delivery.manager, "db", repository)
 
     def confirm(_record: FileRecord, _timeout: float, _actor: int) -> Decision:
         return Decision(choice=True)
