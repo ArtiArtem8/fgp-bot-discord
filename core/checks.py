@@ -18,6 +18,8 @@ def is_owner_app[T]() -> Callable[[T], T]:
         bot = interaction.client
         if not isinstance(bot, commands.Bot):
             return False
-        return await bot.is_owner(interaction.user)
+        # discord.abc.User explicitly lists User and Member as implementations.
+        # ty does not yet match their protocol properties; owner-check tests cover it.
+        return await bot.is_owner(interaction.user)  # ty: ignore[invalid-argument-type]
 
     return app_commands.check(predicate)

@@ -9,7 +9,30 @@ import secrets
 from collections.abc import Sequence
 
 import discord
-from discord import Interaction
+from discord import Interaction, app_commands
+
+error_logger = logging.getLogger(__name__)
+
+
+async def report_command_error(
+    interaction: Interaction, error: app_commands.AppCommandError
+) -> None:
+    """Resolve failed command responses without exposing exception details."""
+    error_logger.error("Application command failed", exc_info=error)
+    text = (
+        "You cannot use this command here."
+        if isinstance(error, app_commands.CheckFailure)
+        else "The command could not be completed. Please try again later."
+    )
+    try:
+        if interaction.response.is_done():
+            _ = await interaction.edit_original_response(content=text, view=None)
+        else:
+            _ = await interaction.response.send_message(text, ephemeral=True)
+    except discord.HTTPException:
+        error_logger.warning(
+            "Could not report the command failure; interaction unavailable"
+        )
 
 
 def get_random_static_emoji(
@@ -43,14 +66,17 @@ def log_command_invocation(logger: logging.Logger, interaction: Interaction) -> 
     else:
         channel_name = getattr(channel, "name", "unknown")
 
-    logger.debug(
+    template = (
         "%(user_name)s#%(user_discriminator)s called command %(command_name)s "
-        "in channel %(channel_name)s of guild %(guild_name)s",
+        "in channel %(channel_name)s of guild %(guild_name)s"
+    )
+    logger.debug(
+        template,
         {
             "user_name": interaction.user.name,
             "user_discriminator": interaction.user.discriminator,
             "command_name": interaction.command.name if interaction.command else "",
             "channel_name": channel_name,
-            "guild_name": interaction.guild if interaction.guild else "N/A",
+            "guild_name": interaction.guild or "N/A",
         },
     )

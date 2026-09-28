@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Self
+from typing import Self, override
 
-from pydantic import AliasPath, BaseModel, Field
+from pydantic import AliasPath, BaseModel, Field, TypeAdapter
 
 from core.models.enums import Category  # noqa: TC001
 
@@ -50,17 +50,15 @@ class TagResponse(list[Tag]):
     @classmethod
     def model_validate(
         cls,
-        data: dict[str, Any] | list[dict[str, Any]],
+        data: object,
     ) -> Self:
         """Handle both successful list responses and empty-object responses."""
-        if isinstance(data, list):
-            return cls([Tag(**item) for item in data])
+        parsed = TypeAdapter[list[Tag] | dict[str, list[Tag]]](
+            list[Tag] | dict[str, list[Tag]]
+        ).validate_python(data)
+        return cls(parsed.get("tags", []) if isinstance(parsed, dict) else parsed)
 
-        if "tags" in data:
-            return cls([Tag(**item) for item in data["tags"]])
-
-        return cls()
-
+    @override
     def __str__(self) -> str:
         """Return newline-separated tag names."""
         return "\n".join([tag.name for tag in self])

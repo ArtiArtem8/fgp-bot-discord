@@ -1,7 +1,9 @@
 """Compression service for API-downloaded files."""
 
+import asyncio
 import logging
 import uuid
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,6 +40,8 @@ _IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".gif"})
 _VIDEO_EXTENSIONS = frozenset({".mp4", ".avi", ".mov", ".mkv", ".webm"})
 
 
+# This resource owner exposes one complete compression operation.
+# pylint: disable-next=too-few-public-methods
 class ApiCompressor:
     """Handles temporary file storage and compression for API downloads."""
 
@@ -46,8 +50,7 @@ class ApiCompressor:
 
         :param CompressorConfig | None config: Optional config for DI/testing
         """
-        self._config = config or CompressorConfig()
-        self._config.temp_dir.mkdir(parents=True, exist_ok=True)
+        self._config: CompressorConfig = config or CompressorConfig()
 
     async def compress_if_needed(
         self,
@@ -79,8 +82,11 @@ class ApiCompressor:
         )
 
         temp_path = await self._write_temp_file(data, filename)
-        try:
+        async with AsyncExitStack() as cleanup:
+            _ = cleanup.push_async_callback(self._cleanup_file, temp_path)
             compressed_path = await self._compress_file(temp_path)
+            if compressed_path != temp_path:
+                _ = cleanup.push_async_callback(self._cleanup_file, compressed_path)
             result_data = await self._read_file(compressed_path)
             final_size = len(result_data)
 
@@ -102,15 +108,6 @@ class ApiCompressor:
                 original_size=original_size,
                 final_size=final_size,
             )
-        finally:
-            await self._cleanup_file(temp_path)
-
-    async def cleanup(self) -> None:
-        """Remove all files from temp directory."""
-        for file in self._config.temp_dir.iterdir():
-            if file.is_file():
-                file.unlink()
-                logger.debug("Cleaned up temp file: %s", file)
 
     async def _write_temp_file(self, data: bytes, filename: str) -> Path:
         """Write data to temporary file for compression processing.
@@ -119,12 +116,19 @@ class ApiCompressor:
         :param str filename: Original filename for extension
         :return Path: Path to written temp file
         """
+        await asyncio.to_thread(
+            self._config.temp_dir.mkdir, parents=True, exist_ok=True
+        )
         suffix = Path(filename).suffix
         temp_name = f"{uuid.uuid4()}{suffix}"
         temp_path = self._config.temp_dir / temp_name
 
-        async with aiofiles.open(temp_path, "wb") as f:
-            await f.write(data)
+        try:
+            async with aiofiles.open(temp_path, "xb") as f:
+                _ = await f.write(data)
+        except BaseException:
+            await self._cleanup_file(temp_path)
+            raise
 
         return temp_path
 
@@ -159,6 +163,5 @@ class ApiCompressor:
 
         :param Path path: Path to cleanup
         """
-        if path.exists():
-            path.unlink()
-            logger.debug("Removed temp file: %s", path)
+        await asyncio.to_thread(path.unlink, missing_ok=True)
+        logger.debug("Removed temp file: %s", path)

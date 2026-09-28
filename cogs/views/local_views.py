@@ -8,6 +8,8 @@ from discord import Interaction, ui
 from core.models import FileRecord
 
 
+# The view requires only embed formatting from this dependency.
+# pylint: disable-next=too-few-public-methods
 class FileInfoFormatterProtocol(Protocol):
     """Protocol for objects that can format file info embeds."""
 
@@ -16,6 +18,8 @@ class FileInfoFormatterProtocol(Protocol):
         ...
 
 
+# The view requires only emoji selection from this dependency.
+# pylint: disable-next=too-few-public-methods
 class EmojiProviderProtocol(Protocol):
     """Protocol for objects that can return random emoji strings."""
 
@@ -32,141 +36,106 @@ class FileInfoPresenterProtocol(
     """Protocol combining dependencies for file info pagination view."""
 
 
-class CompressionConfirmationView(ui.View):
-    """A view for confirming whether to compress a file that exceeds size limit."""
+class DecisionView(ui.View):
+    """Own a single terminal choice, including clicks queued before stop()."""
+
+    def __init__(self, timeout: float) -> None:
+        """Initialize a pending decision with a finite interaction lifetime."""
+        super().__init__(timeout=timeout)
+        self.choice: bool | Literal["compress", "send"] | None = None
+
+    async def complete(
+        self, interaction: Interaction, *, choice: bool | Literal["compress", "send"]
+    ) -> None:
+        """Claim the decision before awaiting Discord and remove its controls."""
+        if self.is_finished():
+            _ = await interaction.response.send_message(
+                "This operation has already finished.", ephemeral=True
+            )
+            return
+        self.choice = choice
+        self.stop()
+        if choice is False:
+            _ = await interaction.response.edit_message(
+                content=f"{interaction.user.mention} Operation cancelled", view=None
+            )
+        else:
+            _ = await interaction.response.edit_message(view=None)
+
+
+class CompressionConfirmationView(DecisionView):
+    """Confirm compression of a newly uploaded file."""
 
     def __init__(self, file_record: FileRecord, timeout: float) -> None:
-        """Initialize the view with source record and timeout.
-
-        :param FileRecord file_record: The oversized source file metadata.
-        :param float timeout: Timeout in seconds.
-        """
-        super().__init__(timeout=timeout)
-        self.file_record = file_record
-        self.choice: bool | None = None
+        """Keep the pending source file and decision lifetime."""
+        super().__init__(timeout)
+        self.file_record: FileRecord = file_record
 
     @ui.button(label="Compress", style=discord.ButtonStyle.green)
     async def compress(
         self,
-        interaction: Interaction,  # noqa: ARG002
-        button: ui.Button["CompressionConfirmationView"],  # noqa: ARG002
+        interaction: Interaction,
+        _button: ui.Button["CompressionConfirmationView"],
     ) -> None:
-        """Handle compress confirmation action."""
-        self.choice = True
-        self.stop()
+        """Confirm compression exactly once."""
+        await self.complete(interaction, choice=True)
 
     @ui.button(label="Cancel", style=discord.ButtonStyle.red)
     async def cancel(
         self,
         interaction: Interaction,
-        button: ui.Button["CompressionConfirmationView"],  # noqa: ARG002
+        _button: ui.Button["CompressionConfirmationView"],
     ) -> None:
-        """Handle cancel action."""
-        await interaction.response.edit_message(
-            content=f"{interaction.user.mention} Operation cancelled",
-            view=None,
-        )
-        self.choice = False
-        self.stop()
-
-    @override
-    async def on_timeout(self) -> None:
-        """Mark selection as timed out."""
-        self.choice = None
+        """Cancel the pending upload."""
+        await self.complete(interaction, choice=False)
 
 
-class SendingConfirmationView(ui.View):
-    """A view for confirming whether to attempt sending an oversized file."""
-
-    def __init__(self, timeout: float) -> None:
-        """Initialize the view with timeout.
-
-        :param float timeout: Timeout in seconds.
-        """
-        super().__init__(timeout=timeout)
-        self.choice: bool | None = None
+class SendingConfirmationView(DecisionView):
+    """Confirm an attempt to send an oversized file."""
 
     @ui.button(label="Try to send", style=discord.ButtonStyle.green)
     async def send(
-        self,
-        interaction: Interaction,  # noqa: ARG002
-        button: ui.Button["SendingConfirmationView"],  # noqa: ARG002
+        self, interaction: Interaction, _button: ui.Button["SendingConfirmationView"]
     ) -> None:
-        """Handle send confirmation action."""
-        self.choice = True
-        self.stop()
+        """Confirm sending exactly once."""
+        await self.complete(interaction, choice=True)
 
     @ui.button(label="Cancel", style=discord.ButtonStyle.red)
     async def cancel(
-        self,
-        interaction: Interaction,  # noqa: ARG002
-        button: ui.Button["SendingConfirmationView"],  # noqa: ARG002
+        self, interaction: Interaction, _button: ui.Button["SendingConfirmationView"]
     ) -> None:
-        """Handle cancel action."""
-        self.choice = False
-        self.stop()
-
-    @override
-    async def on_timeout(self) -> None:
-        """Mark selection as timed out."""
-        self.choice = None
+        """Cancel the pending delivery."""
+        await self.complete(interaction, choice=False)
 
 
-class CompressionOptionView(ui.View):
-    """A view for choosing compression or direct sending for an oversized file."""
+class CompressionOptionView(DecisionView):
+    """Choose compression, direct sending, or cancellation."""
 
     def __init__(self, timeout: float, file_record: FileRecord) -> None:
-        """Initialize the view with timeout and source file metadata.
-
-        :param float timeout: Timeout in seconds.
-        :param FileRecord file_record: File metadata for target file.
-        """
-        super().__init__(timeout=timeout)
-        self.file_record = file_record
-        self._choice: bool | Literal["compress", "send"] | None = None
-
-    @property
-    def choice(self) -> bool | Literal["compress", "send"] | None:
-        """Return selected action state."""
-        return self._choice
+        """Keep the selected source file and decision lifetime."""
+        super().__init__(timeout)
+        self.file_record: FileRecord = file_record
 
     @ui.button(label="Try to Compress", style=discord.ButtonStyle.green)
     async def compress(
-        self,
-        interaction: Interaction,
-        button: ui.Button["CompressionOptionView"],  # noqa: ARG002
+        self, interaction: Interaction, _button: ui.Button["CompressionOptionView"]
     ) -> None:
-        """Choose compression path."""
-        await interaction.response.defer()
-        self._choice = "compress"
-        self.stop()
+        """Choose compression exactly once."""
+        await self.complete(interaction, choice="compress")
 
     @ui.button(label="Send Anyway", style=discord.ButtonStyle.blurple)
     async def send_anyway(
-        self,
-        interaction: Interaction,
-        button: ui.Button["CompressionOptionView"],  # noqa: ARG002
+        self, interaction: Interaction, _button: ui.Button["CompressionOptionView"]
     ) -> None:
-        """Choose direct send path."""
-        await interaction.response.defer()
-        self._choice = "send"
-        self.stop()
+        """Choose direct delivery exactly once."""
+        await self.complete(interaction, choice="send")
 
     @ui.button(label="Cancel", style=discord.ButtonStyle.red)
     async def cancel(
-        self,
-        interaction: Interaction,
-        button: ui.Button["CompressionOptionView"],  # noqa: ARG002
+        self, interaction: Interaction, _button: ui.Button["CompressionOptionView"]
     ) -> None:
-        """Cancel the operation."""
-        await interaction.response.defer()
-        self._choice = False
-        self.stop()
-
-    @override
-    async def on_timeout(self) -> None:
-        """Mark selection as timed out."""
-        self._choice = None
+        """Cancel the pending delivery."""
+        await self.complete(interaction, choice=False)
 
 
 class FileInfoPaginationView(ui.View):
@@ -185,9 +154,12 @@ class FileInfoPaginationView(ui.View):
         :param float timeout: Timeout in seconds.
         """
         super().__init__(timeout=timeout)
-        self.records = records
-        self.presenter = presenter
-        self.current_index = 0
+        if not records:
+            msg = "Pagination requires at least one file record"
+            raise ValueError(msg)
+        self.records: list[FileRecord] = records
+        self.presenter: FileInfoPresenterProtocol = presenter
+        self.current_index: int = 0
 
     def get_current_embed(self, interaction: Interaction) -> discord.Embed:
         """Get embed for current record index.
@@ -200,41 +172,41 @@ class FileInfoPaginationView(ui.View):
         embed = self.presenter.format_file_info(current_record)
         pagination_info = f" | Page {current_index + 1}/{len(self.records)}"
         emoji = self.presenter.get_random_emoji(interaction.guild)
-        embed.add_field(name="", value=emoji)
-        embed.set_footer(text=(embed.footer.text or "") + pagination_info)
+        _ = embed.add_field(name="", value=emoji)
+        _ = embed.set_footer(text=(embed.footer.text or "") + pagination_info)
         return embed
 
     @ui.button(label="Prev", style=discord.ButtonStyle.blurple)
     async def previous_button(
         self,
         interaction: Interaction,
-        button: ui.Button["FileInfoPaginationView"],  # noqa: ARG002
+        _button: ui.Button["FileInfoPaginationView"],
     ) -> None:
         """Navigate to previous record."""
         self.current_index -= 1
         embed = self.get_current_embed(interaction)
-        await interaction.response.edit_message(embed=embed)
+        _ = await interaction.response.edit_message(embed=embed)
 
     @ui.button(label="Next", style=discord.ButtonStyle.blurple)
     async def next_button(
         self,
         interaction: Interaction,
-        button: ui.Button["FileInfoPaginationView"],  # noqa: ARG002
+        _button: ui.Button["FileInfoPaginationView"],
     ) -> None:
         """Navigate to next record."""
         self.current_index += 1
         embed = self.get_current_embed(interaction)
-        await interaction.response.edit_message(embed=embed)
+        _ = await interaction.response.edit_message(embed=embed)
 
     @ui.button(label="Stop", style=discord.ButtonStyle.red)
     async def stop_button(
         self,
         interaction: Interaction,
-        button: ui.Button["FileInfoPaginationView"],  # noqa: ARG002
+        _button: ui.Button["FileInfoPaginationView"],
     ) -> None:
         """Stop pagination and remove interaction controls."""
         embed = self.get_current_embed(interaction)
-        await interaction.response.edit_message(embed=embed, view=None)
+        _ = await interaction.response.edit_message(embed=embed, view=None)
         self.stop()
 
     @override

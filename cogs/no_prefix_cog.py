@@ -15,9 +15,9 @@
 
 import logging
 
-from discord import Message
+from discord import HTTPException, Message
 from discord.ext import commands
-from fuzzywuzzy.process import extractOne  # type: ignore  # noqa: PGH003
+from fuzzywuzzy.process import extractOne
 
 
 class PrefixBlockerCog(commands.Cog):
@@ -28,8 +28,8 @@ class PrefixBlockerCog(commands.Cog):
 
         :param commands.Bot bot: Discord bot instance to monitor for prefix commands
         """
-        self.bot = bot
-        self.logger = logging.getLogger("PrefixBlockerCog")
+        self.bot: commands.Bot = bot
+        self.logger: logging.Logger = logging.getLogger("PrefixBlockerCog")
 
     @commands.Cog.listener()
     async def on_message(self, message: Message) -> None:
@@ -47,7 +47,10 @@ class PrefixBlockerCog(commands.Cog):
         prefixes = await self.bot.get_prefix(message)
         prefixes = [prefixes] if isinstance(prefixes, str) else prefixes
 
-        if not any((message.content.startswith(i), pref := i)[0] for i in prefixes):
+        pref = next(
+            (prefix for prefix in prefixes if message.content.startswith(prefix)), None
+        )
+        if pref is None:
             return
 
         raw_content = message.content.removeprefix(pref).strip()
@@ -56,7 +59,7 @@ class PrefixBlockerCog(commands.Cog):
 
         suggestion = None
         if slash_commands:
-            best_match: tuple[str, int] = extractOne(raw_content, slash_commands)  # pyright: ignore[reportUnknownVariableType, reportAssignmentType]
+            best_match = extractOne(raw_content, slash_commands)
 
             threshold = 25
             if best_match and best_match[1] >= threshold:
@@ -67,8 +70,8 @@ class PrefixBlockerCog(commands.Cog):
             response += f" (возможно вы имели в виду `/{suggestion}`)"
 
         try:
-            await message.reply(response, mention_author=False, delete_after=30)
-        except Exception:
+            _ = await message.reply(response, mention_author=False, delete_after=30)
+        except HTTPException:
             self.logger.exception("Failed to send prefix warning")
 
 

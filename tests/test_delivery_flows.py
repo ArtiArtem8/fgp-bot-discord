@@ -1,0 +1,397 @@
+"""Delivery workflows preserve limits, response fields, and usage accounting."""
+
+import asyncio
+import logging
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal, override
+from unittest.mock import AsyncMock
+
+import aiohttp
+import discord
+import pytest
+
+from config import MAX_FILE_SIZE
+from core.models import FileRecord
+from core.repositories import FileRepository
+from core.services.delivery_service import IdentifierViewFactories, LocalDeliveryService
+from core.services.file_manager import FileManager
+from main import FGPBot
+from tests.doubles import InteractionHarness, double
+
+
+@dataclass(slots=True)
+class Delivery:
+    """Keep each test's service and external boundary handles together."""
+
+    service: LocalDeliveryService
+    manager: FileManager
+    message: discord.WebhookMessage
+    interaction: InteractionHarness
+
+
+@pytest.fixture(name="delivery")
+def delivery_fixture() -> Delivery:
+    """Create a service with only Discord and file-management effects mocked."""
+    manager = double(FileManager, db=double(FileRepository))
+    bot = double(FGPBot, file_manager=manager, emojis=[])
+    service = LocalDeliveryService(
+        bot, logging.getLogger("tests.delivery"), lambda _guild: "emoji"
+    )
+    message = double(discord.WebhookMessage, guild=None)
+    message.edit = AsyncMock(return_value=message)
+    return Delivery(service, manager, message, InteractionHarness())
+
+
+class Decision(discord.ui.View):
+    """A completed decision, preserving the view interface without clock delays."""
+
+    def __init__(self, *, choice: bool | Literal["compress", "send"] | None) -> None:
+        """Create a completed choice for the delivery workflow."""
+        super().__init__()
+        self.choice: bool | Literal["compress", "send"] | None = choice
+
+    @override
+    async def wait(self) -> bool:
+        return self.choice is None
+
+
+async def test_edit_preserves_omitted_fields_and_input_embed(
+    *, delivery: Delivery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An omitted field is preserved; an explicit None clears it."""
+    edit = AsyncMock(return_value=delivery.message)
+    monkeypatch.setattr(delivery.message, "edit", edit)
+    _ = await delivery.service.edit_message(delivery.message, content="status")
+    edit.assert_awaited_once_with(content="status emoji")
+    edit.reset_mock()
+    _ = await delivery.service.edit_message(delivery.message, content=None, view=None)
+    edit.assert_awaited_once_with(content=None, view=None)
+    embed = discord.Embed(title="Original")
+    _ = await delivery.service.edit_message(delivery.message, embed=embed)
+    assert not embed.fields
+
+
+@pytest.mark.parametrize("send_fails", [True, False])
+async def test_usage_count_changes_only_after_success(
+    *,
+    delivery: Delivery,
+    tmp_path: Path,
+    sample_file_record: FileRecord,
+    monkeypatch: pytest.MonkeyPatch,
+    send_fails: bool,
+) -> None:
+    """A failed upload cannot mark a file as sent for its guild."""
+    source = tmp_path / "image.png"
+    _ = source.write_bytes(b"image")
+    sample_file_record.file_path = source
+    monkeypatch.setattr(
+        delivery.manager,
+        "fetch_unsent_file",
+        AsyncMock(return_value=sample_file_record),
+    )
+    increment = AsyncMock()
+    monkeypatch.setattr(delivery.manager, "increment_send_count", increment)
+    if send_fails:
+        delivery.interaction.channel_send.side_effect = OSError("upload failed")
+    await delivery.service.send_random_file(
+        delivery.interaction.interaction, delivery.message, "guild", "meme"
+    )
+    if send_fails:
+        increment.assert_not_awaited()
+    else:
+        increment.assert_awaited_once_with(sample_file_record.file_hash, "guild")
+
+
+# Explicit event handles keep the concurrency regression deterministic.
+# pylint: disable-next=too-many-locals
+async def test_concurrent_random_requests_select_distinct_files(
+    *, delivery: Delivery, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Selection and accounting remain serialized while the upload is pending."""
+    records: list[FileRecord] = []
+    for name in ("first", "second"):
+        path = tmp_path / name
+        _ = await asyncio.to_thread(path.write_bytes, b"image")
+        records.append(
+            FileRecord(
+                file_path=path,
+                file_hash=name,
+                file_size=5,
+                category="meme",
+                created_at=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        )
+    sent: set[str] = set()
+    uploaded: list[str] = []
+    first_upload = asyncio.Event()
+    release_upload = asyncio.Event()
+    second_started = asyncio.Event()
+
+    async def fetch(_guild: str, _category: str) -> FileRecord | None:
+        return next(
+            (record for record in records if record.file_hash not in sent), None
+        )
+
+    async def increment(file_hash: str, _guild: str) -> None:
+        sent.add(file_hash)
+
+    async def upload(*, file: discord.File) -> None:
+        uploaded.append(file.filename)
+        first_upload.set()
+        _ = await release_upload.wait()
+
+    async def second_request() -> None:
+        second_started.set()
+        await delivery.service.send_random_file(
+            delivery.interaction.interaction, delivery.message, "guild", "meme"
+        )
+
+    monkeypatch.setattr(delivery.manager, "fetch_unsent_file", fetch)
+    monkeypatch.setattr(delivery.manager, "increment_send_count", increment)
+    delivery.interaction.channel_send.side_effect = upload
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        _ = tasks.create_task(
+            delivery.service.send_random_file(
+                delivery.interaction.interaction, delivery.message, "guild", "meme"
+            )
+        )
+        _ = await first_upload.wait()
+        _ = tasks.create_task(second_request())
+        _ = await second_started.wait()
+        release_upload.set()
+    assert uploaded == ["first", "second"]
+    assert sent == {"first", "second"}
+
+
+async def test_failed_success_notice_does_not_lose_delivery_accounting(
+    *, delivery: Delivery, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An uploaded file remains sent even if its ephemeral status has expired."""
+    path = tmp_path / "image"
+    _ = await asyncio.to_thread(path.write_bytes, b"image")
+    record = FileRecord(
+        file_path=path,
+        file_hash="hash",
+        file_size=5,
+        category="meme",
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    monkeypatch.setattr(
+        delivery.manager, "fetch_unsent_file", AsyncMock(return_value=record)
+    )
+    increment = AsyncMock()
+    monkeypatch.setattr(delivery.manager, "increment_send_count", increment)
+    error = discord.HTTPException(
+        double(aiohttp.ClientResponse, status=404, reason="gone"), "gone"
+    )
+    monkeypatch.setattr(
+        delivery.message,
+        "edit",
+        AsyncMock(side_effect=[delivery.message, error, error]),
+    )
+    await delivery.service.send_random_file(
+        delivery.interaction.interaction, delivery.message, "guild", "meme"
+    )
+    delivery.interaction.channel_send.assert_awaited_once()
+    increment.assert_awaited_once_with("hash", "guild")
+
+
+@pytest.mark.parametrize("failure", [None, RuntimeError("database failed")])
+async def test_missing_or_failed_random_lookup(
+    *, delivery: Delivery, monkeypatch: pytest.MonkeyPatch, failure: Exception | None
+) -> None:
+    """Empty or failing searches notify the user without attempting an upload."""
+    monkeypatch.setattr(
+        delivery.manager,
+        "fetch_unsent_file",
+        AsyncMock(return_value=None, side_effect=failure),
+    )
+    await delivery.service.send_random_file(
+        delivery.interaction.interaction, delivery.message, "guild", "meme"
+    )
+    delivery.interaction.channel_send.assert_not_awaited()
+
+
+async def test_actual_size_limit(*, delivery: Delivery, tmp_path: Path) -> None:
+    """Disk size is checked even when stale metadata claims a smaller file."""
+    source = tmp_path / "oversize"
+    with source.open("wb") as stream:
+        _ = stream.truncate(MAX_FILE_SIZE + 1)
+    assert not await delivery.service.send_file(
+        delivery.interaction.interaction, delivery.message, source
+    )
+    delivery.interaction.channel_send.assert_not_awaited()
+    assert not await delivery.service.send_file(
+        delivery.interaction.interaction, delivery.message, None
+    )
+
+
+@pytest.mark.parametrize("choice", [None, False, True, "compress", "send"])
+async def test_identifier_decisions(
+    *,
+    delivery: Delivery,
+    sample_file_record: FileRecord,
+    monkeypatch: pytest.MonkeyPatch,
+    choice: bool | Literal["compress", "send"] | None,
+) -> None:
+    """Timeouts, cancellation and compression route to their intended effects."""
+    sample_file_record.file_size = MAX_FILE_SIZE + 1
+    monkeypatch.setattr(
+        delivery.manager, "find_file", AsyncMock(return_value=sample_file_record)
+    )
+    compress = AsyncMock(return_value=None)
+    monkeypatch.setattr(delivery.manager, "compress_file", compress)
+
+    def options(_timeout: float, _record: FileRecord) -> Decision:
+        return Decision(choice=choice)
+
+    def sending(_timeout: float) -> Decision:
+        return Decision(choice=choice)
+
+    await delivery.service.send_file_by_identifier(
+        delivery.interaction.interaction,
+        delivery.message,
+        "hash",
+        "meme",
+        view_factories=IdentifierViewFactories(options, sending),
+    )
+    if choice == "compress":
+        compress.assert_awaited_once()
+    else:
+        compress.assert_not_awaited()
+
+
+@pytest.mark.parametrize("choice", [None, False, True])
+async def test_add_oversized_file_decisions(
+    *,
+    delivery: Delivery,
+    sample_file_record: FileRecord,
+    monkeypatch: pytest.MonkeyPatch,
+    choice: bool | None,
+) -> None:
+    """An abandoned new upload is discarded without deleting stored metadata."""
+    sample_file_record.file_size = MAX_FILE_SIZE + 1
+    discard = AsyncMock()
+    monkeypatch.setattr(delivery.manager, "discard_pending_file", discard)
+    monkeypatch.setattr(delivery.manager, "compress_file", AsyncMock(return_value=None))
+
+    def confirm(_record: FileRecord, _timeout: float) -> Decision:
+        return Decision(choice=choice)
+
+    await delivery.service.add_file_flow(
+        delivery.interaction.interaction,
+        delivery.message,
+        sample_file_record,
+        compression_confirmation_factory=confirm,
+    )
+    discard.assert_awaited_once_with(sample_file_record)
+
+
+@pytest.mark.parametrize("outcome", ["success", "missing", "error"])
+async def test_add_small_file(
+    *,
+    delivery: Delivery,
+    sample_file_record: FileRecord,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    """Successful adds survive, rejected inserts and failures are reported."""
+    add = AsyncMock(
+        return_value=sample_file_record if outcome == "success" else None,
+        side_effect=RuntimeError("insert failed") if outcome == "error" else None,
+    )
+    discard = AsyncMock()
+    monkeypatch.setattr(delivery.manager, "add_file_to_db", add)
+    monkeypatch.setattr(delivery.manager, "discard_pending_file", discard)
+
+    def confirm(_record: FileRecord, _timeout: float) -> Decision:
+        msg = "Small files must not prompt for compression"
+        raise AssertionError(msg)
+
+    await delivery.service.add_file_flow(
+        delivery.interaction.interaction,
+        delivery.message,
+        sample_file_record,
+        compression_confirmation_factory=confirm,
+    )
+    add.assert_awaited_once_with(sample_file_record)
+    if outcome == "error":
+        discard.assert_awaited_once()
+    else:
+        discard.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "scenario", [(True, True), (True, False), (False, True), (False, False)]
+)
+async def test_successful_compression_flow(
+    *,
+    delivery: Delivery,
+    sample_file_record: FileRecord,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: tuple[bool, bool],
+) -> None:
+    """Compression preserves the original identity and converted metadata."""
+    new_file, persists = scenario
+    sample_file_record.file_size = MAX_FILE_SIZE + 1
+    output = tmp_path / "small.png"
+    _ = output.write_bytes(b"ok")
+    converted = sample_file_record.model_copy(
+        update={"file_path": output, "file_hash": "converted", "file_size": 2}
+    )
+    stored = sample_file_record.model_copy(
+        update={
+            "converted_path": output,
+            "converted_hash": "converted",
+            "converted_size": 2,
+        }
+    )
+    monkeypatch.setattr(
+        delivery.manager, "compress_file", AsyncMock(return_value=converted)
+    )
+    monkeypatch.setattr(
+        delivery.manager,
+        "add_file_to_db",
+        AsyncMock(return_value=stored if persists else None),
+    )
+    repository = double(
+        FileRepository,
+        update_converted_file=AsyncMock(return_value=stored if persists else None),
+    )
+    monkeypatch.setattr(delivery.manager, "db", repository)
+
+    def confirm(_record: FileRecord, _timeout: float) -> Decision:
+        return Decision(choice=True)
+
+    def options(_timeout: float, _record: FileRecord) -> Decision:
+        return Decision(choice="compress")
+
+    def sending(_timeout: float) -> Decision:
+        return Decision(choice=True)
+
+    if new_file:
+        await delivery.service.add_file_flow(
+            delivery.interaction.interaction,
+            delivery.message,
+            sample_file_record,
+            compression_confirmation_factory=confirm,
+        )
+        delivery.interaction.channel_send.assert_not_awaited()
+    else:
+        monkeypatch.setattr(
+            delivery.manager, "find_file", AsyncMock(return_value=sample_file_record)
+        )
+        await delivery.service.send_file_by_identifier(
+            delivery.interaction.interaction,
+            delivery.message,
+            "hash",
+            "meme",
+            view_factories=IdentifierViewFactories(options, sending),
+        )
+        if persists:
+            delivery.interaction.channel_send.assert_awaited_once()
+        else:
+            delivery.interaction.channel_send.assert_not_awaited()

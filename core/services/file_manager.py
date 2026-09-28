@@ -6,6 +6,8 @@ hash-based comparisons. It's designed to handle asynchronous file operations
 and maintain consistency between disk contents and database records.
 """
 
+import asyncio
+import contextlib
 import logging
 import random
 import secrets
@@ -56,7 +58,8 @@ class FileManager:
             the provided database should already be properly initialized.
 
         """
-        self.db = db
+        self.db: FileRepository = db
+        self._mutation_lock: asyncio.Lock = asyncio.Lock()
 
     @staticmethod
     def _build_candidate_path(
@@ -130,6 +133,11 @@ class FileManager:
         :rtype: list[FileRecord]
         """
         logger.debug("Processing directory: %s (%s)", directory, category)
+        if not await asyncio.to_thread(directory.is_dir):
+            logger.warning(
+                "Media directory unavailable; retaining its records: %s", directory
+            )
+            return []
 
         existing_db_paths = set(await self.db.get_all_filepaths_of_category(category))
         disk_count = await get_count_of_files(directory)
@@ -169,7 +177,7 @@ class FileManager:
                 path,
                 category,
             )
-            await self.db.delete_file_record_by_path(path)
+            _ = await self.db.delete_file_record_by_path(path)
 
         return new_records
 
@@ -247,14 +255,16 @@ class FileManager:
             max_size_bytes / 1024 / 1024,
         )
         for file_record in large_files:
-            await self.compress_file_into_db(file_record)
+            _ = await self.compress_file_into_db(file_record)
 
     async def delete_original_file(self, file_record: FileRecord) -> None:
         """Delete the original file if a converted version exists.
 
         :param FileRecord file_record: The file record to process
         """
-        if not file_record.converted_path:
+        if file_record.converted_path is None or not await file_exists(
+            file_record.converted_path
+        ):
             logger.warning(
                 "File %s does not have a converted file, skipping deletion.",
                 file_record.file_path,
@@ -291,20 +301,22 @@ class FileManager:
         stem = Path(filename).stem or secrets.token_urlsafe(16)
         suffix = Path(filename).suffix
 
+        async with asyncio.timeout(30):
+            data = await attachment.read()
         counter = 1
         while True:
             dest = self._build_candidate_path(target_dir, stem, suffix, counter)
             try:
                 logger.debug("Downloading %s to %s", attachment.filename, dest)
-                data = await attachment.read()
                 await write_to_file_exclusive(dest, data)
             except FileExistsError:
                 counter += 1
                 continue
-            except Exception:
+            try:
+                return await self._build_file_record(dest, category)
+            except BaseException:
                 await self.try_unlink(dest)
                 raise
-            return await self._build_file_record(dest, category)
 
     async def compress_file(
         self,
@@ -334,7 +346,7 @@ class FileManager:
                 return None
 
             converted_dir = CONVERTED_DIR / record.category
-            converted_dir.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(converted_dir.mkdir, parents=True, exist_ok=True)
             compressed_stem = f"{record.file_path.stem}_compressed"
             suffix = compressed_path.suffix
             counter = 1
@@ -353,7 +365,7 @@ class FileManager:
                     continue
 
                 try:
-                    compressed_path.replace(final_path)
+                    _ = await asyncio.to_thread(compressed_path.replace, final_path)
                 except Exception:
                     await self.try_unlink(final_path)
                     raise
@@ -367,7 +379,7 @@ class FileManager:
                 created_at=datetime.now(UTC),
             )
 
-        except Exception:
+        except (OSError, ValueError, RuntimeError):
             logger.exception("Compression failed.")
             return None
 
@@ -415,7 +427,7 @@ class FileManager:
             logger.debug("Unlinked %s.", path)
         except FileNotFoundError:
             logger.debug("File not found: %s", path)
-        except Exception:
+        except OSError:
             logger.exception("Failed to unlink %s.", path)
 
     async def delete_file_record(self, file_record: FileRecord) -> None:
@@ -423,10 +435,22 @@ class FileManager:
 
         :param FileRecord file_record: The file record to delete
         """
-        await self.try_unlink(file_record.file_path)
-        if file_record.converted_path:
-            await self.try_unlink(file_record.converted_path)
-        await self.db.delete_file_record_by_hash(file_record.file_hash)
+        async with self._mutation_lock:
+            for path in (file_record.file_path, file_record.converted_path):
+                if path is not None:
+                    with contextlib.suppress(FileNotFoundError):
+                        await remove_file(path)
+            _ = await self.db.delete_file_record_by_hash(file_record.file_hash)
+
+    async def discard_pending_file(self, file_record: FileRecord) -> None:
+        """Remove unpersisted upload files without deleting an existing duplicate."""
+        stored = await self.db.get_file_record_by_hash(file_record.file_hash)
+        protected: set[Path | None] = (
+            {stored.file_path, stored.converted_path} if stored else set()
+        )
+        for path in (file_record.file_path, file_record.converted_path):
+            if path is not None and path not in protected:
+                await self.try_unlink(path)
 
     async def increment_send_count(self, file_hash: str, guild_id: str) -> None:
         """Increase the send count for the file and guild, updating the last sent time.
@@ -434,7 +458,7 @@ class FileManager:
         :param str file_hash: The file hash of the file record to update.
         :param str guild_id: The guild ID associated with the file record.
         """
-        await self.db.increment_send_count(file_hash, guild_id)
+        _ = await self.db.increment_send_count(file_hash, guild_id)
 
     async def check_file_size(self, file_path: Path) -> tuple[int, bool]:
         """Determine the file size and if it is within the allowed size limit.
@@ -469,26 +493,29 @@ class FileManager:
             logger.error("Converted file does not exist: %s", converted_path)
             return None
 
-        existing_record = await self.db.get_file_record_by_hash(file_record.file_hash)
-        if existing_record:
-            logger.info("File already exists in database: %s", file_path)
-            if existing_record.file_path != file_path:
-                await self.try_unlink(file_path)
-            return existing_record
+        async with self._mutation_lock:
+            existing_record = await self.db.get_file_record_by_hash(
+                file_record.file_hash
+            )
+            if existing_record:
+                logger.info("File already exists in database: %s", file_path)
+                if existing_record.file_path != file_path:
+                    await self.try_unlink(file_path)
+                return existing_record
 
-        # Insert into database
-        await self.db.insert_file_record(file_record)
-        logger.info("Added new file to database: %s", file_path)
-        return file_record
+            # Insert into database
+            await self.db.insert_file_record(file_record)
+            logger.info("Added new file to database: %s", file_path)
+            return file_record
 
-    async def compress_file_into_db(self, file_record: FileRecord) -> None | FileRecord:
+    async def compress_file_into_db(self, file_record: FileRecord) -> FileRecord | None:
         """Compress the file if needed and update its database record.
 
         :param FileRecord file_record: The file record to compress
         :return: Updated file record, or None if compression fails
         :rtype: FileRecord | None
         """
-        if file_record.file_size < MAX_FILE_SIZE:
+        if file_record.file_size <= MAX_FILE_SIZE:
             logger.info(
                 "File %s is under the size limit, no need to compress.",
                 file_record.file_path,

@@ -19,7 +19,7 @@ class ListenerCog(commands.Cog):
 
         :param `commands.Bot` bot: Discord bot instance to associate with this cog
         """
-        self.bot = bot
+        self.bot: commands.Bot = bot
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:

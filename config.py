@@ -1,100 +1,102 @@
-"""Configuration for for fgp-bot-discord."""
+"""Static application paths and explicit runtime configuration loading."""
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
-from dotenv import load_dotenv
-
-load_dotenv()
-
-ENCODING = "utf-8"
-
-DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN")
 DISCORD_BOT_PREFIX = "!fgp"
-DISCORD_BOT_OWNER_ID = int(os.getenv("DISCORD_BOT_OWNER_ID", "0"))
 ROOT_DIR = Path(__file__).parent
-
-REACT_CHANCE = 160  # 0.625%
-MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
-
+REACT_CHANCE = 160
+MAX_FILE_SIZE = 10 * 1024 * 1024
 DATA_DIR = ROOT_DIR / "data"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-LOG_FILENAME = os.getenv("LOG_FILENAME", "fgp_bot.log")
-
-LOG_FILE = DATA_DIR / LOG_FILENAME
-LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
-
 DATABASE_FILE = DATA_DIR / "file.db"
-
 MEME_DIR = DATA_DIR / "memes"
-MEME_DIR.mkdir(parents=True, exist_ok=True)
-
 PRIVATE_DIR = DATA_DIR / "private"
-# PRIVATE_DIR = Path(r"E:\Python\fgpbot\Data\(NSFW)File_Restore")  # noqa: ERA001
-PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
-
-CATEGORY_MAP: dict[Path, str] = {
-    MEME_DIR: "meme",
-    PRIVATE_DIR: "private",
-}
-
-
 CONVERTED_DIR = DATA_DIR / "converted"
-CONVERTED_DIR.mkdir(parents=True, exist_ok=True)
-
 TEMP_DIR = DATA_DIR / "temp"
-TEMP_DIR.mkdir(parents=True, exist_ok=True)
+CATEGORY_MAP: dict[Path, str] = {MEME_DIR: "meme", PRIVATE_DIR: "private"}
 
 
-LOGGING_CONFIG: dict[str, object] = {
-    "version": 1,
-    "disable_existing_loggers": False,
-    "formatters": {
-        "detailed": {
-            "format": "{asctime} {levelname:<8} [{name}]: {message}",
-            "datefmt": "%Y-%m-%d %H:%M:%S",
-            "style": "{",
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """Validated startup values; environment overrides dotenv defaults."""
+
+    token: str
+    owner_id: int
+    log_filename: str = "fgp_bot.log"
+    log_level: str = "INFO"
+
+
+def load_settings() -> Settings:
+    """Read environment once at startup, rejecting missing or invalid values."""
+    token = os.getenv("DISCORD_BOT_TOKEN", "")
+    if not token.strip():
+        msg = "Missing DISCORD_BOT_TOKEN"
+        raise ValueError(msg)
+    owner_id = int(os.getenv("DISCORD_BOT_OWNER_ID", "0"))
+    level = os.getenv("LOG_LEVEL", "INFO").upper()
+    if owner_id < 0 or level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+        msg = "Invalid owner ID or log level"
+        raise ValueError(msg)
+    return Settings(token, owner_id, os.getenv("LOG_FILENAME", "fgp_bot.log"), level)
+
+
+def prepare_directories() -> None:
+    """Create application directories during startup, never during import."""
+    for directory in (DATA_DIR, MEME_DIR, PRIVATE_DIR, CONVERTED_DIR, TEMP_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
+
+
+def logging_config(settings: Settings) -> dict[str, object]:
+    """Build the logging configuration from validated startup settings."""
+    return {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {
+            "detailed": {
+                "format": "{asctime} {levelname:<8} [{name}]: {message}",
+                "datefmt": "%Y-%m-%d %H:%M:%S",
+                "style": "{",
+            },
+            "simple": {
+                "format": "[{levelname:<8}] {name}: {message}",
+                "style": "{",
+            },
         },
-        "simple": {
-            "format": "[{levelname:<8}] {name}: {message}",
-            "style": "{",
+        "handlers": {
+            "file_handler": {
+                "class": "logging.FileHandler",
+                "encoding": "utf-8",
+                "formatter": "detailed",
+                "mode": "a",
+                "filename": DATA_DIR / settings.log_filename,
+                "level": settings.log_level,
+            },
+            "console": {
+                "class": "logging.StreamHandler",
+                "formatter": "simple",
+                "level": settings.log_level,
+            },
         },
-    },
-    "handlers": {
-        "file_handler": {
-            "class": "logging.FileHandler",
-            "encoding": "utf-8",
-            "formatter": "detailed",
-            "mode": "a",
-            "filename": LOG_FILE,
-            "level": LOG_LEVEL,
-        },
-        "console": {
-            "class": "logging.StreamHandler",
-            "formatter": "simple",
-            "level": LOG_LEVEL,
-        },
-    },
-    "root": {
-        "handlers": ["file_handler", "console"],
-        "level": LOG_LEVEL,
-    },
-    "loggers": {
-        "discord": {
+        "root": {
             "handlers": ["file_handler", "console"],
-            "level": ("ERROR", "INFO")[LOG_LEVEL == "DEBUG"],
-            "propagate": False,
+            "level": settings.log_level,
         },
-        "cogs": {
-            "handlers": ["file_handler", "console"],
-            "level": ("INFO", "DEBUG")[LOG_LEVEL == "DEBUG"],
-            "propagate": False,
+        "loggers": {
+            "discord": {
+                "handlers": ["file_handler", "console"],
+                "level": ("ERROR", "INFO")[settings.log_level == "DEBUG"],
+                "propagate": False,
+            },
+            "cogs": {
+                "handlers": ["file_handler", "console"],
+                "level": ("INFO", "DEBUG")[settings.log_level == "DEBUG"],
+                "propagate": False,
+            },
+            "aiosqlite": {
+                "handlers": ["file_handler"],
+                "level": ("ERROR", "DEBUG")[settings.log_level == "DEBUG"],
+                "propagate": False,
+            },
         },
-        "aiosqlite": {
-            "handlers": ["file_handler"],
-            "level": ("ERROR", "DEBUG")[LOG_LEVEL == "DEBUG"],
-            "propagate": False,
-        },
-    },
-}
+    }

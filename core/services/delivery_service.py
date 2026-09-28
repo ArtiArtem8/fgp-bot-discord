@@ -4,19 +4,25 @@ This module contains business logic previously embedded in the local cog:
 file selection, size handling, compression orchestration, and message updates.
 """
 
+import asyncio
+import contextlib
 import datetime
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Literal, Protocol, cast
+from typing import Literal, Protocol, TypedDict
+from weakref import WeakValueDictionary
 
+import aiosqlite
 import discord
 from discord import Interaction, WebhookMessage, ui
 from discord.utils import format_dt
 
 from config import MAX_FILE_SIZE
 from core.models import FileRecord
+from utils import get_file_size
 
 COMPRESSIBLE_SUFFIXES: frozenset[str] = frozenset(
     {
@@ -32,10 +38,26 @@ COMPRESSIBLE_SUFFIXES: frozenset[str] = frozenset(
     },
 )
 
-UNSET: object = object()
-"""Internal sentinel representing omitted edit parameters."""
+
+class Unset(Enum):
+    """Distinguish omitted edit values from explicitly cleared fields."""
+
+    VALUE = "unset"
 
 
+UNSET = Unset.VALUE
+
+
+class MessageEdit(TypedDict, total=False):
+    """Only the message fields explicitly requested by the caller."""
+
+    content: str | None
+    view: ui.View | None
+    embed: discord.Embed | None
+
+
+# Delivery depends only on this conversion persistence operation.
+# pylint: disable-next=too-few-public-methods
 class FileDatabaseProtocol(Protocol):
     """Database contract required by local delivery workflows."""
 
@@ -88,6 +110,10 @@ class FileManagerProtocol(Protocol):
 
     async def delete_file_record(self, file_record: FileRecord) -> None:
         """Delete file metadata and related files."""
+        ...
+
+    async def discard_pending_file(self, file_record: FileRecord) -> None:
+        """Remove only unpersisted upload files, retaining existing duplicates."""
         ...
 
 
@@ -153,9 +179,13 @@ class LocalDeliveryService:
         :param logging.Logger logger: Logger for operational diagnostics.
         :param EmojiProvider emoji_provider: Function for selecting random emoji text.
         """
-        self.bot = bot
-        self.logger = logger
-        self._emoji_provider = emoji_provider
+        self.bot: LocalDeliveryBotProtocol = bot
+        self.logger: logging.Logger = logger
+        self._emoji_provider: EmojiProvider = emoji_provider
+        self._delivery_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
+            WeakValueDictionary()
+        )
+        self._pending_usage: dict[tuple[str, str], str] = {}
 
     @staticmethod
     def get_guild_id(interaction: Interaction) -> str:
@@ -191,9 +221,8 @@ class LocalDeliveryService:
         :param FileRecord file: File metadata to validate.
         :return bool: True when selected representation is within limit.
         """
-        if file.converted_size:
-            return file.converted_size <= MAX_FILE_SIZE
-        return file.file_size <= MAX_FILE_SIZE
+        selected = LocalDeliveryService._select_delivery_path(file)
+        return LocalDeliveryService._selected_file_size(file, selected) <= MAX_FILE_SIZE
 
     @staticmethod
     def _select_delivery_path(file: FileRecord) -> Path:
@@ -206,8 +235,7 @@ class LocalDeliveryService:
             file.converted_size
             and file.converted_hash
             and file.converted_path
-            and file.file_size > MAX_FILE_SIZE
-            and file.converted_size <= MAX_FILE_SIZE
+            and file.converted_size <= MAX_FILE_SIZE < file.file_size
         ):
             return file.converted_path
         return file.file_path
@@ -261,9 +289,9 @@ class LocalDeliveryService:
         self,
         message: WebhookMessage,
         *,
-        content: str | None | object = UNSET,
-        view: ui.View | None | object = UNSET,
-        embed: discord.Embed | None | object = UNSET,
+        content: str | Unset | None = UNSET,
+        view: ui.View | Unset | None = UNSET,
+        embed: discord.Embed | Unset | None = UNSET,
     ) -> WebhookMessage:
         """Edit status message while appending a random emoji marker.
 
@@ -278,23 +306,17 @@ class LocalDeliveryService:
         """
         emoji = self._emoji_provider(message.guild)
 
-        if isinstance(content, str) and content:
-            content = f"{content} {emoji}"
-        if isinstance(embed, discord.Embed):
-            embed.add_field(name=" ", value=emoji)
-
-        if content is UNSET:
-            content = None
-        if view is UNSET:
-            view = None
-        if embed is UNSET:
-            embed = None
-
-        return await message.edit(
-            content=cast("str | None", content),
-            view=cast("ui.View | None", view),
-            embed=cast("discord.Embed | None", embed),
-        )
+        fields: MessageEdit = {}
+        if not isinstance(content, Unset):
+            fields["content"] = f"{content} {emoji}" if content else content
+        if not isinstance(view, Unset):
+            fields["view"] = view
+        if not isinstance(embed, Unset):
+            if embed is not None:
+                embed = embed.copy()
+                _ = embed.add_field(name=" ", value=emoji)
+            fields["embed"] = embed
+        return await message.edit(**fields)
 
     def format_record_display(self, file_record: FileRecord) -> str:
         """Format a text summary for a file record.
@@ -327,20 +349,22 @@ class LocalDeliveryService:
             title="File information",
             timestamp=file_record.created_at,
         )
-        embed.add_field(name="Hash", value=f"`{file_record.file_hash}`")
-        embed.add_field(name="Category", value=file_record.category)
-        embed.add_field(
+        _ = embed.add_field(name="Hash", value=f"`{file_record.file_hash}`")
+        _ = embed.add_field(name="Category", value=file_record.category)
+        _ = embed.add_field(
             name="Size",
             value=self.human_readable_size(file_record.file_size),
         )
-        embed.add_field(name="Created at", value=format_dt(file_record.created_at, "R"))
-        embed.add_field(
+        _ = embed.add_field(
+            name="Created at", value=format_dt(file_record.created_at, "R")
+        )
+        _ = embed.add_field(
             name="Converted Size",
             value=self.human_readable_size(file_record.converted_size)
             if file_record.converted_size
             else "Not converted",
         )
-        embed.add_field(
+        _ = embed.add_field(
             name="Converted Hash",
             value=f"`{file_record.converted_hash}`"
             if file_record.converted_size
@@ -353,7 +377,7 @@ class LocalDeliveryService:
             if file_record.converted_path
             else None
         )
-        embed.add_field(
+        _ = embed.add_field(
             name="Paths",
             value=f"main=`{original_path}`, converted=`{converted_path}`",
             inline=False,
@@ -376,9 +400,9 @@ class LocalDeliveryService:
         """
         try:
             file = await self.bot.file_manager.fetch_unsent_file(guild_id, content_type)
-        except Exception:
+        except (OSError, RuntimeError, aiosqlite.Error):
             self.logger.exception("Failed to fetch %s file", content_type)
-            await self.edit_message(
+            _ = await self.edit_message(
                 message,
                 content=f"Files not available for {content_type}",
                 view=None,
@@ -386,7 +410,7 @@ class LocalDeliveryService:
             return None
 
         if not file:
-            await self.edit_message(
+            _ = await self.edit_message(
                 message,
                 content=f"No {content_type} available",
                 view=None,
@@ -411,7 +435,7 @@ class LocalDeliveryService:
         """
         file = await self.bot.file_manager.find_file(identifier, content_type)
         if not file:
-            await self.edit_message(
+            _ = await self.edit_message(
                 message,
                 content="Invalid file identifier",
                 view=None,
@@ -425,6 +449,8 @@ class LocalDeliveryService:
         message: WebhookMessage,
         file_path: Path | None,
         file_name: str | None = None,
+        *,
+        notify_success: bool = True,
     ) -> bool:
         """Send file payload to interaction channel.
 
@@ -432,31 +458,51 @@ class LocalDeliveryService:
         :param WebhookMessage message: Status message to update.
         :param Path | None file_path: Path to send.
         :param str | None file_name: Optional output filename.
+        :param notify_success: Whether to update status immediately after upload.
         :return bool: True when delivery succeeds.
         """
         if not file_path:
-            await self.edit_message(message, content="No files available", view=None)
+            _ = await self.edit_message(
+                message, content="No files available", view=None
+            )
             return False
 
         try:
-            await self.edit_message(message, content="Sending file...", view=None)
+            _ = await self.edit_message(message, content="Sending file...", view=None)
+            if await get_file_size(file_path) > MAX_FILE_SIZE:
+                _ = await self.edit_message(
+                    message, content="File exceeds the upload limit", view=None
+                )
+                return False
             channel = interaction.channel
-            if channel is None:
-                await self.edit_message(
+            if not isinstance(channel, discord.abc.Messageable):
+                _ = await self.edit_message(
                     message,
                     content="No channel available",
                     view=None,
                 )
                 return False
 
-            await channel.send(file=discord.File(file_path, file_name))  # type: ignore[attr-defined]
-            await self.edit_message(message, content="File sent!", view=None)
-        except Exception:
+            with contextlib.closing(discord.File(file_path, file_name)) as attachment:
+                async with asyncio.timeout(60):
+                    _ = await channel.send(file=attachment)
+        except (OSError, discord.HTTPException):
             self.logger.exception("Failed to send file")
-            await self.edit_message(message, content="Failed to send file")
+            with contextlib.suppress(discord.HTTPException):
+                _ = await self.edit_message(message, content="Failed to send file")
             return False
-        else:
-            return True
+        if notify_success:
+            await self._notify_file_sent(message)
+        return True
+
+    async def _notify_file_sent(self, message: WebhookMessage) -> None:
+        """Report success without treating an expired status as a failed upload."""
+        try:
+            _ = await self.edit_message(message, content="File sent!", view=None)
+        except discord.HTTPException:
+            self.logger.warning(
+                "File sent, but its status message could not be updated"
+            )
 
     async def send_file_by_identifier(
         self,
@@ -484,15 +530,16 @@ class LocalDeliveryService:
             return
 
         file_record, file_path = file_data
-        await self.edit_message(message, content="File Found!")
+        _ = await self.edit_message(message, content="File Found!")
 
         if self.is_file_record_within_size_limit(file_record):
             file_name = self.build_delivery_filename(file_record, file_path)
-            await self.send_file(interaction, message, file_path, file_name)
+            _ = await self.send_file(interaction, message, file_path, file_name)
             return
 
-        size = self._selected_file_size(file_record, file_path)
-        size_str = self.human_readable_size(size)
+        size_str = self.human_readable_size(
+            self._selected_file_size(file_record, file_path)
+        )
         is_compressible = self.is_compressible_path(file_path)
 
         if is_compressible:
@@ -505,15 +552,18 @@ class LocalDeliveryService:
             decision_view = view_factories.sending_confirmation_factory(15)
             text = f"File is too large to send ({size_str})"
 
-        await self.edit_message(
+        if not isinstance(decision_view, ui.View):
+            msg = "Decision factories must return a Discord View"
+            raise TypeError(msg)
+        _ = await self.edit_message(
             message,
             content=text,
-            view=cast("ui.View", decision_view),
+            view=decision_view,
         )
-        await decision_view.wait()
+        _ = await decision_view.wait()
 
         if decision_view.choice is None:
-            await self.edit_message(
+            _ = await self.edit_message(
                 message,
                 content="Confirmation timed out",
                 view=None,
@@ -521,7 +571,7 @@ class LocalDeliveryService:
             return
 
         if not decision_view.choice:
-            await self.edit_message(message, content="Cancelled", view=None)
+            _ = await self.edit_message(message, content="Cancelled", view=None)
             return
 
         if is_compressible and decision_view.choice == "compress":
@@ -534,7 +584,7 @@ class LocalDeliveryService:
             return
 
         file_name = self.build_delivery_filename(file_record, file_path)
-        await self.send_file(interaction, message, file_path, file_name)
+        _ = await self.send_file(interaction, message, file_path, file_name)
 
     async def send_random_file(
         self,
@@ -553,20 +603,34 @@ class LocalDeliveryService:
         :param str content_type: Content category.
         :param bool increment_send_count: Whether to increment send count on success.
         """
-        result = await self._get_random_file(message, guild_id, content_type)
-        if not result:
-            self.logger.error("Failed to get random file")
-            return
+        key = (guild_id, content_type)
+        lock = self._delivery_locks.setdefault(key, asyncio.Lock())
+        # Keep a strong reference while waiting; unused guild locks can be collected.
+        async with lock:
+            # A previous upload can have succeeded before accounting failed or was
+            # cancelled. Reconcile it before allowing another selection in this scope.
+            await self._flush_pending_usage(key)
+            result = await self._get_random_file(message, guild_id, content_type)
+            if not result:
+                return
 
-        file_record, file_path = result
-        file_name = self.build_delivery_filename(file_record, file_path)
-        success = await self.send_file(interaction, message, file_path, file_name)
-
-        if success and increment_send_count:
-            await self.bot.file_manager.increment_send_count(
-                file_record.file_hash,
-                guild_id,
+            file_record, file_path = result
+            file_name = self.build_delivery_filename(file_record, file_path)
+            success = await self.send_file(
+                interaction, message, file_path, file_name, notify_success=False
             )
+
+            if success and increment_send_count:
+                self._pending_usage[key] = file_record.file_hash
+                await self._flush_pending_usage(key)
+            if success:
+                await self._notify_file_sent(message)
+
+    async def _flush_pending_usage(self, key: tuple[str, str]) -> None:
+        """Retain pending accounting until persistence confirms the update."""
+        if file_hash := self._pending_usage.get(key):
+            await self.bot.file_manager.increment_send_count(file_hash, key[0])
+            del self._pending_usage[key]
 
     async def add_file_flow(
         self,
@@ -587,6 +651,9 @@ class LocalDeliveryService:
         if file_record.file_size > MAX_FILE_SIZE:
             timeout = 60
             confirmation_view = compression_confirmation_factory(file_record, timeout)
+            if not isinstance(confirmation_view, ui.View):
+                msg = "Confirmation factories must return a Discord View"
+                raise TypeError(msg)
             expires_at = format_dt(
                 discord.utils.utcnow() + datetime.timedelta(seconds=timeout),
                 "R",
@@ -602,21 +669,21 @@ class LocalDeliveryService:
             message = await self.edit_message(
                 message,
                 content=text,
-                view=cast("ui.View", confirmation_view),
+                view=confirmation_view,
             )
-            await confirmation_view.wait()
+            _ = await confirmation_view.wait()
 
             if confirmation_view.choice is None:
-                await self.edit_message(
+                _ = await self.edit_message(
                     message,
                     content="Confirmation timed out",
                     view=None,
                 )
-                await self.bot.file_manager.delete_file_record(file_record)
+                await self.bot.file_manager.discard_pending_file(file_record)
                 return
 
             if not confirmation_view.choice:
-                await self.bot.file_manager.delete_file_record(file_record)
+                await self.bot.file_manager.discard_pending_file(file_record)
                 return
 
             await self._handle_compression_flow(
@@ -630,17 +697,23 @@ class LocalDeliveryService:
         try:
             final_record = await self.bot.file_manager.add_file_to_db(file_record)
             if not final_record:
-                await self.edit_message(message, content="Failed to add file")
+                _ = await self.edit_message(message, content="Failed to add file")
                 return
 
             success_message = "Successfully added file!\n" + self.format_record_display(
                 final_record,
             )
-            await self.edit_message(message, content=success_message)
-        except Exception as error:
+            _ = await self.edit_message(message, content=success_message)
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            aiosqlite.Error,
+            discord.HTTPException,
+        ) as error:
             self.logger.exception("Failed to add file")
             await interaction.followup.send(f"Failed to add file: {error!s}")
-            await self.bot.file_manager.delete_file_record(file_record)
+            await self.bot.file_manager.discard_pending_file(file_record)
 
     async def _handle_compression_flow(
         self,
@@ -657,17 +730,21 @@ class LocalDeliveryService:
         :param FileRecord file_record: Source file metadata.
         :param bool is_new_file: Whether source record is pending insert.
         """
-        await self.edit_message(message, content="Compressing file...", view=None)
+        _ = await self.edit_message(message, content="Compressing file...", view=None)
 
         try:
             compressed_record = await self.bot.file_manager.compress_file(file_record)
             if not compressed_record:
-                await self.edit_message(message, content="Compression failed")
+                _ = await self.edit_message(message, content="Compression failed")
                 if is_new_file:
-                    await self.bot.file_manager.delete_file_record(file_record)
+                    await self.bot.file_manager.discard_pending_file(file_record)
                 return
 
             if is_new_file:
+                # The upload owner must be able to clean both outputs on cancellation.
+                file_record.converted_path = compressed_record.file_path
+                file_record.converted_hash = compressed_record.file_hash
+                file_record.converted_size = compressed_record.file_size
                 final_record = FileRecord(
                     file_path=file_record.file_path,
                     file_hash=file_record.file_hash,
@@ -683,7 +760,7 @@ class LocalDeliveryService:
                     final_record,
                 )
                 if not inserted_record:
-                    await self.edit_message(
+                    _ = await self.edit_message(
                         message,
                         content="Failed to add compressed file",
                     )
@@ -693,7 +770,7 @@ class LocalDeliveryService:
                     "Successfully compressed and added file!\n"
                     + self.format_record_display(inserted_record)
                 )
-                await self.edit_message(message, content=success_message)
+                _ = await self.edit_message(message, content=success_message)
                 return
 
             updated_record = await self.bot.file_manager.db.update_converted_file(
@@ -703,7 +780,9 @@ class LocalDeliveryService:
                 compressed_record.file_size,
             )
             if not updated_record:
-                await self.edit_message(message, content="Failed to update file record")
+                _ = await self.edit_message(
+                    message, content="Failed to update file record"
+                )
                 return
 
             compressed_size = self.human_readable_size(compressed_record.file_size)
@@ -720,12 +799,20 @@ class LocalDeliveryService:
                 file_name,
             )
             if success:
-                await self.edit_message(
+                _ = await self.edit_message(
                     message,
                     content=f"Compressed! ({original_size} → {compressed_size})",
                 )
-        except Exception as error:
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            aiosqlite.Error,
+            discord.HTTPException,
+        ) as error:
             self.logger.exception("Compression flow failed")
-            await self.edit_message(message, content=f"Compression failed: {error!s}")
+            _ = await self.edit_message(
+                message, content=f"Compression failed: {error!s}"
+            )
             if is_new_file:
-                await self.bot.file_manager.delete_file_record(file_record)
+                await self.bot.file_manager.discard_pending_file(file_record)

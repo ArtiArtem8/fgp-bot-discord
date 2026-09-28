@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import aiosqlite
+from pydantic import TypeAdapter
 
 from core.models import FileRecord
 
@@ -14,6 +15,8 @@ if TYPE_CHECKING:
     from core.db import Database
 
 logger = logging.getLogger("FileRepository")
+_TEXT_ADAPTER = TypeAdapter(str)
+_COUNT_ADAPTER = TypeAdapter(int)
 
 
 class FileRepository:
@@ -24,7 +27,7 @@ class FileRepository:
 
         :param Database database: Shared database manager.
         """
-        self.database = database
+        self.database: Database = database
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -68,7 +71,7 @@ class FileRepository:
         """
         values = self._serialize_insert_record(file_record)
         async with self.database.transaction_write("insert_file_record") as conn:
-            await conn.execute(sql, values)
+            _ = await conn.execute(sql, values)
 
     async def insert_file_records(self, file_records: list[FileRecord]) -> None:
         """Insert multiple file records into the file_tracking table.
@@ -111,10 +114,12 @@ class FileRepository:
 
         data_to_insert = [self._serialize_insert_record(rec) for rec in file_records]
         async with self.database.transaction_write("insert_file_records") as conn:
-            await conn.executemany(sql, data_to_insert)
+            _ = await conn.executemany(sql, data_to_insert)
 
     @staticmethod
-    def _serialize_insert_record(file_record: FileRecord) -> dict[str, Any]:
+    def _serialize_insert_record(
+        file_record: FileRecord,
+    ) -> dict[str, str | int | None]:
         """Serialize insert payload while keeping legacy guild_usage untouched."""
         return {
             "file_hash": file_record.file_hash,
@@ -147,8 +152,8 @@ class FileRepository:
         sql = (
             """SELECT * FROM file_tracking WHERE file_hash = ? OR converted_hash = ?"""
         )
-        async with self.conn.cursor() as cursor:
-            await cursor.execute(sql, (file_hash, file_hash))
+        async with self.database.read_cursor() as cursor:
+            _ = await cursor.execute(sql, (file_hash, file_hash))
             row = await cursor.fetchone()
             if row is None:
                 return None
@@ -182,7 +187,7 @@ class FileRepository:
 
         try:
             async with self.database.transaction_write("increment_send_count") as conn:
-                await conn.execute(upsert_sql, (guild_id, file_hash))
+                _ = await conn.execute(upsert_sql, (guild_id, file_hash))
                 async with conn.execute(select_sql, (file_hash,)) as cursor:
                     updated = await cursor.fetchone()
                     if updated is None:
@@ -190,7 +195,7 @@ class FileRepository:
                     return self._row_to_file_record(updated)
         except aiosqlite.Error:
             logger.exception("Error incrementing send count")
-            return None
+            raise
 
     async def update_converted_file(
         self,
@@ -283,8 +288,8 @@ class FileRepository:
         :return FileRecord | None: The file record if found, otherwise None.
         """
         sql = "SELECT * FROM file_tracking WHERE file_path = ?"
-        async with self.conn.cursor() as cursor:
-            await cursor.execute(sql, (str(file_path),))
+        async with self.database.read_cursor() as cursor:
+            _ = await cursor.execute(sql, (str(file_path),))
             row = await cursor.fetchone()
             if row is None:
                 return None
@@ -319,12 +324,12 @@ class FileRepository:
         :return int: The count of file records for the specified category.
         """
         sql = "SELECT COUNT(*) FROM file_tracking WHERE category = ?"
-        async with self.conn.cursor() as cursor:
-            await cursor.execute(sql, (category,))
+        async with self.database.read_cursor() as cursor:
+            _ = await cursor.execute(sql, (category,))
             row = await cursor.fetchone()
             if row is None:
                 return 0
-            return row[0]
+            return _COUNT_ADAPTER.validate_python(row[0], strict=True)
 
     async def get_unsent_files(self, guild_id: str, category: str) -> list[FileRecord]:
         """Get all file records that have not been sent.
@@ -340,8 +345,8 @@ class FileRepository:
         WHERE ft.category = ?
             AND COALESCE(gfu.send_count, 0) = 0
         """
-        async with self.conn.cursor() as cursor:
-            await cursor.execute(sql, (guild_id, category))
+        async with self.database.read_cursor() as cursor:
+            _ = await cursor.execute(sql, (guild_id, category))
             rows = await cursor.fetchall()
             return [self._row_to_file_record(row) for row in rows]
 
@@ -353,8 +358,8 @@ class FileRepository:
         :rtype: list[FileRecord]
         """
         sql = "SELECT * FROM file_tracking WHERE file_size > ?"
-        async with self.conn.cursor() as cursor:
-            await cursor.execute(sql, (size,))
+        async with self.database.read_cursor() as cursor:
+            _ = await cursor.execute(sql, (size,))
             rows = await cursor.fetchall()
             return [self._row_to_file_record(row) for row in rows]
 
@@ -364,10 +369,12 @@ class FileRepository:
         :return tuple[str, ...]: A tuple of file hashes.
         """
         sql = "SELECT file_hash FROM file_tracking"
-        async with self.conn.cursor() as cursor:
-            await cursor.execute(sql)
+        async with self.database.read_cursor() as cursor:
+            _ = await cursor.execute(sql)
             rows = await cursor.fetchall()
-            return tuple(row[0] for row in rows)
+            return tuple(
+                _TEXT_ADAPTER.validate_python(row[0], strict=True) for row in rows
+            )
 
     async def get_all_filepaths_of_category(self, category: str) -> tuple[Path, ...]:
         """Get all file paths of a specific category.
@@ -376,10 +383,12 @@ class FileRepository:
         :return tuple[Path, ...]: A tuple of file paths.
         """
         sql = "SELECT file_path FROM file_tracking WHERE category = ?"
-        async with self.conn.cursor() as cursor:
-            await cursor.execute(sql, (category,))
+        async with self.database.read_cursor() as cursor:
+            _ = await cursor.execute(sql, (category,))
             rows = await cursor.fetchall()
-            return tuple(Path(row[0]) for row in rows)
+            return tuple(
+                Path(_TEXT_ADAPTER.validate_python(row[0], strict=True)) for row in rows
+            )
 
     async def get_file_records_by_filename(self, filename: str) -> list[FileRecord]:
         """Get all file records by filename using a LIKE query.
@@ -388,7 +397,7 @@ class FileRepository:
         :return list[FileRecord]: Matching file records
         """
         sql = "SELECT * FROM file_tracking WHERE file_path LIKE ?"
-        async with self.conn.cursor() as cursor:
-            await cursor.execute(sql, (f"%{filename}%",))
+        async with self.database.read_cursor() as cursor:
+            _ = await cursor.execute(sql, (f"%{filename}%",))
             rows = await cursor.fetchall()
             return [self._row_to_file_record(row) for row in rows]

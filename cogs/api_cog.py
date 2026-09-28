@@ -4,6 +4,7 @@ import contextlib
 import io
 import logging
 import secrets
+from collections.abc import Sequence
 
 import aiohttp
 import aiohttp.client_exceptions
@@ -12,18 +13,19 @@ from discord import Interaction, app_commands
 from discord.ext import commands
 
 from cogs.views import TagSearchView
-from core.api_client import APIError, ContentParams
+from core.api_client import ContentParams
 from core.api_compressor import ApiCompressor
 from core.discord_interaction_utils import (
     get_random_static_emoji,
     log_command_invocation,
 )
-from core.exceptions import FileTooLargeError
+from core.exceptions import APIError, FileTooLargeError
+from core.models import MediaContent
 from core.models.enums import Category, DateRange, FileType, Rating, SortOrder
+from core.services.recent_media import RecentMedia
 from main import FGPBot
 
 logger = logging.getLogger(__name__)
-MAX_MESSAGE_LENGTH = 1990
 
 
 class ApiCog(commands.Cog):
@@ -34,9 +36,10 @@ class ApiCog(commands.Cog):
 
         :param FGPBot bot: The bot instance this cog is attached to
         """
-        self.bot = bot
-        self._compressor = ApiCompressor()
+        self.bot: FGPBot = bot
+        self._compressor: ApiCompressor = ApiCompressor()
         self._active_users: set[int] = set()
+        self._recent_media: RecentMedia = RecentMedia()
 
     def _get_random_emoji(self, guild: discord.Guild | None) -> str:
         """Retrieve a random static emoji from the guild or the bot's emojis.
@@ -54,6 +57,146 @@ class ApiCog(commands.Cog):
         """
         log_command_invocation(logger, interaction)
 
+    def _get_fallback_channel(
+        self,
+        interaction: Interaction,
+    ) -> discord.abc.Messageable | None:
+        """Return a channel that can accept fallback messages.
+
+        :param Interaction interaction: Interaction to inspect.
+        :return FallbackMessageable | None: Messageable channel or None.
+        """
+        channel = interaction.channel
+        if isinstance(channel, discord.abc.Messageable):
+            return channel
+        return None
+
+    async def _defer_response(
+        self,
+        interaction: Interaction,
+        *,
+        thinking: bool = False,
+        ephemeral: bool = False,
+    ) -> bool:
+        """Attempt to defer an interaction and tolerate expired tokens.
+
+        :param Interaction interaction: Interaction to acknowledge.
+        :param bool thinking: Whether Discord should show the thinking state.
+        :param bool ephemeral: Whether the deferred response should be ephemeral.
+        :return bool: True when defer succeeded or was already completed.
+        """
+        defer_kwargs: dict[str, bool] = {"thinking": thinking}
+        if ephemeral:
+            defer_kwargs["ephemeral"] = True
+
+        try:
+            _ = await interaction.response.defer(**defer_kwargs)
+        except discord.InteractionResponded:
+            return True
+        except discord.NotFound:
+            logger.warning(
+                "Interaction expired before defer; public replies may use the channel",
+            )
+            return False
+        return True
+
+    async def _send_text_with_fallback(
+        self,
+        interaction: Interaction,
+        *,
+        content: str,
+        wait: bool = False,
+        ephemeral: bool = False,
+    ) -> tuple[bool, discord.Message | discord.WebhookMessage | None]:
+        """Send text followup response with fallback to channel.send.
+
+        :param Interaction interaction: Interaction to respond to.
+        :param str content: Text content.
+        :param bool wait: Whether to wait for a sent message object.
+        :param bool ephemeral: Whether the followup should be ephemeral.
+        :return tuple[bool, discord.Message | discord.WebhookMessage | None]:
+            A tuple of (sent_via_followup, sent_message).
+        """
+        message: discord.WebhookMessage | None = None
+        try:
+            if wait:
+                if ephemeral:
+                    message = await interaction.followup.send(
+                        content=content,
+                        ephemeral=True,
+                        wait=True,
+                    )
+                else:
+                    message = await interaction.followup.send(
+                        content=content,
+                        wait=True,
+                    )
+            elif ephemeral:
+                await interaction.followup.send(
+                    content=content,
+                    ephemeral=True,
+                )
+            else:
+                await interaction.followup.send(content=content)
+        except (discord.NotFound, discord.HTTPException):
+            logger.warning(
+                "Interaction token expired/invalid, falling back to channel.send",
+            )
+        else:
+            return True, message
+
+        if ephemeral:
+            return False, None
+        channel = self._get_fallback_channel(interaction)
+        if channel is None:
+            return False, None
+
+        with contextlib.suppress(discord.HTTPException):
+            channel_message = await channel.send(
+                content=f"{interaction.user.mention} {content}",
+            )
+            return False, channel_message
+
+        return False, None
+
+    async def _send_file_with_fallback(
+        self,
+        interaction: Interaction,
+        *,
+        file: discord.File,
+    ) -> bool:
+        """Send file followup response with fallback to channel.send.
+
+        :param Interaction interaction: Interaction to respond to.
+        :param discord.File file: File attachment to send.
+        :return bool: True when the file was sent successfully.
+        """
+        try:
+            await interaction.followup.send(file=file)
+        except (discord.NotFound, discord.HTTPException):
+            logger.warning(
+                "Interaction token expired/invalid, falling back to channel.send",
+            )
+        else:
+            return True
+
+        channel = self._get_fallback_channel(interaction)
+        if channel is None:
+            return False
+
+        # Webhook.send closes the supplied File even on error; own a fresh wrapper.
+        file.reset()
+        with (
+            contextlib.suppress(discord.HTTPException),
+            contextlib.closing(
+                discord.File(file.fp, filename=file.filename)
+            ) as retry_file,
+        ):
+            _ = await channel.send(content=interaction.user.mention, file=retry_file)
+            return True
+
+        return False
+
     async def _validate_context(self, interaction: Interaction) -> bool:
         """Validate the command context (Channel type, NSFW, Whitelist).
 
@@ -68,7 +211,7 @@ class ApiCog(commands.Cog):
             (discord.GroupChannel, discord.Thread),
         ):
             msg = f"You are not in channel {self._get_random_emoji(interaction.guild)}"
-            await interaction.response.send_message(msg, ephemeral=True)
+            _ = await interaction.response.send_message(msg, ephemeral=True)
             return False
 
         # 2. NSFW Check
@@ -78,17 +221,7 @@ class ApiCog(commands.Cog):
         ):
             emoji = self._get_random_emoji(interaction.guild)
             msg = f"You are not in an NSFW channel. {emoji}"
-            await interaction.response.send_message(msg, ephemeral=True)
-            return False
-
-        # 3. Whitelist Check (Placeholder)
-        if (
-            interaction.user.id != self.bot.owner_id and False  # noqa: SIM223
-        ):
-            await interaction.response.send_message(
-                "Вы не в белом списке",
-                ephemeral=True,
-            )
+            _ = await interaction.response.send_message(msg, ephemeral=True)
             return False
 
         return True
@@ -103,24 +236,32 @@ class ApiCog(commands.Cog):
         :param Interaction interaction: The interaction context.
         :param Exception error: The exception that occurred.
         """
-        try:
-            if isinstance(error, FileTooLargeError):
-                await interaction.followup.send(
-                    f"File too large ({error.size_mb:.1f}MB), cannot compress further",
-                )
-            elif isinstance(error, APIError):
-                await interaction.followup.send("API Error occurred, try again later")
-            elif isinstance(error, aiohttp.client_exceptions.ClientConnectorError):
-                await interaction.followup.send("Connection Error, try again later")
-            else:
-                logger.exception("Failed to get posts")
-                message = await interaction.followup.send(
-                    "Failed to get posts",
-                    wait=True,
-                )
+        if isinstance(error, FileTooLargeError):
+            _ = await self._send_text_with_fallback(
+                interaction,
+                content=(
+                    f"File too large ({error.size_mb:.1f}MB), cannot compress further"
+                ),
+            )
+        elif isinstance(error, APIError):
+            _ = await self._send_text_with_fallback(
+                interaction,
+                content="API Error occurred, try again later",
+            )
+        elif isinstance(error, aiohttp.client_exceptions.ClientConnectorError):
+            _ = await self._send_text_with_fallback(
+                interaction,
+                content="Connection Error, try again later",
+            )
+        else:
+            logger.error("Failed to get posts", exc_info=error)
+            sent_via_followup, message = await self._send_text_with_fallback(
+                interaction,
+                content="Failed to get posts",
+                wait=True,
+            )
+            if sent_via_followup and message is not None:
                 await message.delete(delay=60)
-        except discord.HTTPException:
-            pass
 
     @app_commands.command(name="e", description="Get a picture with advanced filtering")
     @app_commands.describe(
@@ -131,9 +272,12 @@ class ApiCog(commands.Cog):
         date_range=("Filter posts from the last X days"),
         max_filesize_mb=("Max file size in MB (e.g. 10)"),
     )
+    # Discord slash options are individual parameters in the public command contract.
+    # pylint: disable-next=too-many-arguments
     async def posts(  # noqa: PLR0913
         self,
         interaction: Interaction,
+        *,
         tags: str = "",
         rating: Rating | None = None,
         file_type: FileType | None = None,
@@ -151,20 +295,21 @@ class ApiCog(commands.Cog):
         :param DateRange | None date_range: Time range filter (default: None)
         :param int | None max_filesize_mb: Max file size in MB (default: None)
         """
+        user_id = interaction.user.id
         self._log_command(interaction)
         if not await self._validate_context(interaction):
             return
 
-        if interaction.user.id in self._active_users:
-            await interaction.response.send_message(
+        if user_id in self._active_users:
+            _ = await interaction.response.send_message(
                 "You have a pending request, please wait.",
                 ephemeral=True,
             )
             return
 
-        self._active_users.add(interaction.user.id)
-        await interaction.response.defer(thinking=True)
+        self._active_users.add(user_id)
         try:
+            _ = await self._defer_response(interaction, thinking=True)
             params = ContentParams(
                 tags=tags.split(),
                 rating=rating,
@@ -176,42 +321,57 @@ class ApiCog(commands.Cog):
             res = await self.bot.api_client.get_content(content_params=params)
             if len(res.posts) == 0:
                 emoji = self._get_random_emoji(interaction.guild)
-                await interaction.followup.send(
-                    f"No posts found {emoji}",
+                _ = await self._send_text_with_fallback(
+                    interaction,
+                    content=f"No posts found {emoji}",
                     ephemeral=True,
                 )
                 return
-            random_res = secrets.choice(res.posts)
-            data = await self.bot.api_client.download_file(random_res.file.url)
-            filename = f"{random_res.file.hash}.{random_res.file.extension}"
-            result = await self._compressor.compress_if_needed(data, filename)
+            await self._deliver_random_post(interaction, res.posts)
 
-            with contextlib.suppress(discord.NotFound, discord.HTTPException):
-                await interaction.followup.send(
-                    file=discord.File(
-                        io.BytesIO(result.data),
-                        filename=result.filename,
-                    ),
-                )
-                return
-
-            logger.warning(
-                "Interaction token expired/invalid, falling back to channel.send",
-            )
-            if interaction.channel:
-                with contextlib.suppress(discord.HTTPException):
-                    await interaction.channel.send(  # type: ignore[attr-defined]
-                        file=discord.File(
-                            io.BytesIO(result.data),
-                            filename=result.filename,
-                        ),
-                        content=interaction.user.mention,
-                    )
-
-        except Exception as e:  # noqa: BLE001
+        # The command boundary reports unexpected failures and always releases the user.
+        except Exception as e:  # noqa: BLE001  # pylint: disable=broad-exception-caught
             await self._handle_api_error(interaction, e)
         finally:
-            self._active_users.discard(interaction.user.id)
+            self._active_users.discard(user_id)
+
+    async def _deliver_random_post(
+        self, interaction: Interaction, posts: Sequence[MediaContent]
+    ) -> None:
+        """Choose randomly from unseen files in the complete returned candidate list."""
+        if interaction.channel is None:
+            return
+        channel_id = interaction.channel.id
+        async with self._recent_media.lock_for(channel_id):
+            unseen = [
+                post
+                for post in posts
+                if not self._recent_media.contains(
+                    channel_id, post.file.hash or post.file.url
+                )
+            ]
+            if not unseen:
+                text = "All returned files were already sent here. Try different tags."
+                _ = await self._send_text_with_fallback(
+                    interaction,
+                    content=text,
+                )
+                return
+            post = secrets.choice(unseen)
+            media_hash = post.file.hash or post.file.url
+            data = await self.bot.api_client.download_file(post.file.url)
+            filename = f"{post.file.hash}.{post.file.extension}"
+            result = await self._compressor.compress_if_needed(data, filename)
+            with contextlib.closing(
+                discord.File(io.BytesIO(result.data), filename=result.filename)
+            ) as attachment:
+                sent = await self._send_file_with_fallback(interaction, file=attachment)
+            if sent:
+                self._recent_media.remember(channel_id, media_hash)
+            else:
+                _ = await self._send_text_with_fallback(
+                    interaction, content="Could not send the file. Please try again."
+                )
 
     @app_commands.command(name="t", description="Search tags")
     async def tags(
@@ -230,7 +390,7 @@ class ApiCog(commands.Cog):
         if not await self._validate_context(interaction):
             return
 
-        await interaction.response.defer(thinking=True, ephemeral=True)
+        _ = await interaction.response.defer(thinking=True, ephemeral=True)
 
         view = TagSearchView(
             api_client=self.bot.api_client,

@@ -1,14 +1,16 @@
 """Utilities for working with files asynchronously."""
 
+import asyncio
+import contextlib
 import hashlib
 import logging
+import os
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
 import aiofiles
 import aiofiles.os as aios
 
-HASH_ALGO = hashlib.sha256
 DEFAULT_CHUNK_SIZE = 65536
 
 logger = logging.getLogger(__name__)
@@ -25,8 +27,11 @@ async def hash_file(file_path: Path, chunk_size: int = DEFAULT_CHUNK_SIZE) -> st
     :param int chunk_size: Size of chunks to read into memory (default: 64KB).
     :return str: Hexadecimal digest of the file's hash.
     """
+    if chunk_size <= 0:
+        msg = "chunk_size must be positive"
+        raise ValueError(msg)
     async with aiofiles.open(file_path, "rb") as f:
-        file_hash = HASH_ALGO()
+        file_hash = hashlib.sha256()
         while chunk := await f.read(chunk_size):
             file_hash.update(chunk)
     return file_hash.hexdigest()
@@ -39,7 +44,7 @@ async def write_to_file(file_path: Path, data: bytes) -> None:
     :param bytes data: The data to write to the file.
     """
     async with aiofiles.open(file_path, "wb") as f:
-        await f.write(data)
+        _ = await f.write(data)
 
 
 async def write_to_file_exclusive(file_path: Path, data: bytes) -> None:
@@ -50,7 +55,13 @@ async def write_to_file_exclusive(file_path: Path, data: bytes) -> None:
     :raises FileExistsError: If the file already exists.
     """
     async with aiofiles.open(file_path, "xb") as f:
-        await f.write(data)
+        try:
+            _ = await f.write(data)
+        except BaseException:
+            await f.close()
+            with contextlib.suppress(FileNotFoundError):
+                await aios.remove(file_path)
+            raise
 
 
 async def touch_file_exclusive(file_path: Path) -> None:
@@ -103,22 +114,29 @@ async def get_files(directory_path: Path) -> AsyncGenerator[Path, None]:
     :rtype: AsyncGenerator[Path, None]
     """
     try:
-        if not await aios.path.isdir(directory_path):
-            logger.warning(
-                "%s is not a directory or does not exist. Skipping.",
-                directory_path,
-            )
-            return
-    except OSError:
-        logger.warning("Cannot access %s. Skipping.", directory_path)
+        entries = await asyncio.to_thread(_scan_directory, directory_path)
+    except (FileNotFoundError, NotADirectoryError):
+        logger.warning("Directory does not exist: %s", directory_path)
         return
-    for entry in await aios.scandir(directory_path):
-        entry_path = Path(entry.path)
-        if entry.is_file():
+    for entry_path, is_file, is_directory in entries:
+        if is_file:
             yield entry_path
-        elif entry.is_dir():
+        elif is_directory:
             async for sub_entry in get_files(entry_path):
                 yield sub_entry
+
+
+def _scan_directory(directory: Path) -> list[tuple[Path, bool, bool]]:
+    """Close directory handles in the worker and avoid following symlink cycles."""
+    with os.scandir(directory) as entries:
+        return [
+            (
+                Path(entry.path),
+                entry.is_file(follow_symlinks=False),
+                entry.is_dir(follow_symlinks=False),
+            )
+            for entry in entries
+        ]
 
 
 async def get_count_of_files(directory_path: Path) -> int:

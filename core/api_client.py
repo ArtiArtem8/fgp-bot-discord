@@ -8,12 +8,15 @@ import asyncio
 import base64
 import logging
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import Any, Self
+from typing import Self
+from urllib.parse import urlsplit
 
 import aiohttp
 from aiolimiter import AsyncLimiter
+from pydantic import JsonValue, TypeAdapter
 
 from core.exceptions import APIError, EnvVarError
 from core.models import ContentResponse, TagResponse
@@ -21,9 +24,9 @@ from core.models.enums import Category, DateRange, FileType, Rating, SortOrder
 
 logger = logging.getLogger(__name__)
 
-type ResponseData = dict[str, Any] | bytes | list[dict[str, Any]]
+type ResponseData = JsonValue | bytes
 type ResponseResult = tuple[int, ResponseData]
-type QueueRequest = tuple[str, dict[str, Any], asyncio.Future[ResponseResult]]
+type QueueRequest = tuple[str, Mapping[str, str | int], asyncio.Future[ResponseResult]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +71,8 @@ class ContentParams:
 
 
 @dataclass(frozen=True, slots=True)
+# Configuration fields are independent validated API settings.
+# pylint: disable-next=too-many-instance-attributes
 class APIConfig:
     """Configuration for API client interaction.
 
@@ -89,6 +94,7 @@ class APIConfig:
     max_workers: int = 2
     max_requests: int = 2
     request_timeout: int = 10
+    max_response_bytes: int = 100 * 1024 * 1024
 
     def __post_init__(self) -> None:
         """Validate the base URL format after initialization."""
@@ -96,6 +102,17 @@ class APIConfig:
             msg = "Base URL must start with https:// (got %s)"
             logger.error(msg, self.base_url)
             raise ValueError(msg % self.base_url)
+        if (
+            min(
+                self.max_workers,
+                self.max_requests,
+                self.request_timeout,
+                self.max_response_bytes,
+            )
+            <= 0
+        ):
+            msg = "API concurrency, timeouts and response limits must be positive"
+            raise ValueError(msg)
 
     @classmethod
     def from_env(cls) -> Self:
@@ -170,12 +187,15 @@ class MediaAPIClient:
 
         :param APIConfig config: Configuration object with API credentials and settings
         """
-        self.config = config
-        self.queue: asyncio.Queue[QueueRequest] = asyncio.Queue()
-        self.limiter = AsyncLimiter(1, 3)
-        self.semaphore = asyncio.Semaphore(self.config.max_workers)
-        self.session = aiohttp.ClientSession(
-            headers=self._create_headers(),
+        self.config: APIConfig = config
+        self.queue: asyncio.Queue[QueueRequest] = asyncio.Queue(
+            maxsize=config.max_requests
+        )
+        self.limiter: AsyncLimiter = AsyncLimiter(1, 3)
+        self._closed: bool = False
+        self._close_task: asyncio.Task[None] | None = None
+        self.session: aiohttp.ClientSession = aiohttp.ClientSession(
+            headers={"User-Agent": config.user_agent},
             timeout=aiohttp.ClientTimeout(self.config.request_timeout),
         )
         self.workers: list[asyncio.Task[None]] = [
@@ -211,7 +231,8 @@ class MediaAPIClient:
             except asyncio.CancelledError:
                 self._handle_worker_cancellation(request)
                 raise
-            except Exception as error:  # noqa: BLE001
+            # The worker supervisor must settle the future even for unexpected failures.
+            except Exception as error:  # noqa: BLE001  # pylint: disable=broad-exception-caught
                 self._handle_worker_error(request, error)
             finally:
                 if request is not None:
@@ -220,7 +241,9 @@ class MediaAPIClient:
     async def _execute_request(self, request: QueueRequest) -> None:
         """Process a queued request while respecting worker and rate limits."""
         url, params, future = request
-        async with self.semaphore, self.limiter:
+        async with self.limiter:
+            if future.done():
+                return
             await self._process_request(url, params, future)
 
     def _handle_worker_cancellation(self, request: QueueRequest | None) -> None:
@@ -230,7 +253,7 @@ class MediaAPIClient:
         url, _, future = request
         logger.debug("Worker cancelled while processing %s.", url)
         if not future.done():
-            future.cancel()
+            _ = future.cancel()
 
     def _handle_worker_error(
         self,
@@ -239,7 +262,7 @@ class MediaAPIClient:
     ) -> None:
         """Log worker errors and propagate them to the waiting future."""
         url = request[0] if request else None
-        logger.exception("Worker error on %s.", url)
+        logger.error("Worker error on %s.", url, exc_info=error)
         if request is None:
             return
         future = request[2]
@@ -249,7 +272,7 @@ class MediaAPIClient:
     async def _process_request(
         self,
         url: str,
-        params: dict[str, Any],
+        params: Mapping[str, str | int],
         future: asyncio.Future[ResponseResult],
     ) -> None:
         """Process a single API request and set the result on the future.
@@ -259,22 +282,39 @@ class MediaAPIClient:
         :param asyncio.Future future: Future to set the result or exception
         """
         logger.debug("Processing request: %s", url)
-        async with self.session.get(url=url, params=params) as response:
+        # Media URLs can point to a separate CDN; never forward API credentials there.
+        headers = (
+            self._create_headers()
+            if urlsplit(url).netloc == urlsplit(self.config.base_url).netloc
+            and urlsplit(url).scheme == "https"
+            else {}
+        )
+        async with self.session.get(
+            url=url, params=params, headers=headers
+        ) as response:
             if response.status in (
                 HTTPStatus.TOO_MANY_REQUESTS,
                 HTTPStatus.SERVICE_UNAVAILABLE,
             ):
-                future.set_exception(Exception("API rate limit exceeded"))
+                if not future.done():
+                    future.set_exception(APIError("API rate limit exceeded"))
                 return
             response.raise_for_status()
 
             content_type: str = response.headers.get("Content-Type", "")
+            body = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                if len(body) + len(chunk) > self.config.max_response_bytes:
+                    msg = "API response exceeds the configured size limit"
+                    raise APIError(msg)
+                body.extend(chunk)
             data: ResponseData = (
-                await response.json()
+                TypeAdapter[JsonValue](JsonValue).validate_json(body)
                 if "application/json" in content_type
-                else await response.read()
+                else bytes(body)
             )
-            future.set_result((response.status, data))
+            if not future.done():
+                future.set_result((response.status, data))
 
     async def get_content(
         self,
@@ -363,7 +403,7 @@ class MediaAPIClient:
     async def _enqueue_request(
         self,
         endpoint: str | None,
-        params: dict[str, Any],
+        params: Mapping[str, str | int],
     ) -> ResponseData:
         """Enqueue a request and await the response.
 
@@ -373,19 +413,25 @@ class MediaAPIClient:
         :raises APIError: If the API status code indicates an error
         :raises ClientConnectorError: If cannot connect to the API
         """
-        future: asyncio.Future[ResponseResult] = asyncio.Future()
         url = f"{self.config.base_url}/{endpoint}"
-        await self.queue.put(
-            (url, {k: v for k, v in params.items() if v is not None}, future),
-        )
-        logger.debug("Enqueued request: %s", url)
-        status, data = await future
-        return self._process_response(data, status)
+        return await self._submit(url, params)
 
     async def _enqueue_url_request(self, url: str) -> ResponseData:
-        future: asyncio.Future[ResponseResult] = asyncio.Future()
-        await self.queue.put((url, {}, future))
-        status, data = await future
+        return await self._submit(url, {})
+
+    async def _submit(self, url: str, params: Mapping[str, str | int]) -> ResponseData:
+        """Bound queued work and apply a deadline covering queueing and network I/O."""
+        if self._closed:
+            msg = "API client is closed"
+            raise APIError(msg)
+        future = asyncio.Future[ResponseResult]()
+        try:
+            self.queue.put_nowait((url, params, future))
+        except asyncio.QueueFull as error:
+            msg = "API request queue is full"
+            raise APIError(msg) from error
+        async with asyncio.timeout(self.config.request_timeout):
+            status, data = await future
         return self._process_response(data, status)
 
     def _process_response(self, data: ResponseData, status: int) -> ResponseData:
@@ -408,9 +454,22 @@ class MediaAPIClient:
         raise APIError(msg)
 
     async def close(self) -> None:
-        """Close the client, canceling workers and closing the session."""
-        await self.queue.join()
+        """Stop accepting requests and finish cleanup even if a caller is cancelled."""
+        if self._close_task is None:
+            self._closed = True
+            self._close_task = asyncio.create_task(self._close_resources())
+        await asyncio.shield(self._close_task)
+
+    async def _close_resources(self) -> None:
+        """Cancel pending work, settle callers, and release the HTTP session."""
         for worker in self.workers:
-            worker.cancel()
-        await asyncio.gather(*self.workers, return_exceptions=True)
-        await self.session.close()
+            _ = worker.cancel()
+        try:
+            _ = await asyncio.gather(*self.workers, return_exceptions=True)
+            while not self.queue.empty():
+                _, _, future = self.queue.get_nowait()
+                if not future.done():
+                    _ = future.cancel()
+                self.queue.task_done()
+        finally:
+            await self.session.close()

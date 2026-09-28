@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from datetime import datetime  # noqa: TC003
 from pathlib import Path  # noqa: TC003
-from typing import Any, cast
 
 from pydantic import (
     BaseModel,
     Field,
+    TypeAdapter,
     field_validator,
 )
 
@@ -19,6 +18,9 @@ class GuildUsage(BaseModel):
 
     send_count: int = 0
     last_sent: datetime | None = None
+
+
+_GUILD_USAGE_ADAPTER = TypeAdapter(dict[str, GuildUsage])
 
 
 class FileRecord(BaseModel):
@@ -41,33 +43,6 @@ class FileRecord(BaseModel):
         """Accept dict/JSON-string payload and normalize into GuildUsage map."""
         if value is None or value == "":
             return {}
-        if isinstance(value, dict):
-            dict_value = cast("dict[str, Any]", value)
-            dict_result: dict[str, GuildUsage] = {}
-            for key, entry in dict_value.items():
-                if isinstance(entry, GuildUsage):
-                    dict_result[key] = entry
-                    continue
-                if isinstance(entry, dict):
-                    dict_result[key] = GuildUsage.model_validate(
-                        cast("dict[str, Any]", entry),
-                    )
-                    continue
-                msg = f"Unsupported guild_usage item type: {type(entry)!r}"
-                raise TypeError(msg)
-            return dict_result
         if isinstance(value, str):
-            parsed = json.loads(value)
-            if not isinstance(parsed, dict):
-                msg = "guild_usage JSON must decode to an object"
-                raise TypeError(msg)
-            parsed_dict = cast("dict[str, Any]", parsed)
-            parsed_result: dict[str, GuildUsage] = {}
-            for key, entry in parsed_dict.items():
-                if not isinstance(entry, dict):
-                    msg = "guild_usage JSON must be mapping[str, object]"
-                    raise TypeError(msg)
-                parsed_result[key] = GuildUsage.model_validate(entry)
-            return parsed_result
-        msg = f"Unsupported guild_usage payload type: {type(value)!r}"
-        raise TypeError(msg)
+            return _GUILD_USAGE_ADAPTER.validate_json(value)
+        return _GUILD_USAGE_ADAPTER.validate_python(value)

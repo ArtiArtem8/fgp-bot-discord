@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import aiosqlite
+from pydantic import TypeAdapter
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator
 
 logger = logging.getLogger("Database")
 
@@ -36,12 +37,17 @@ class Database:
         :param Path | None migrations_dir: Optional override for migration folder.
         :param int busy_timeout_ms: SQLite busy timeout in milliseconds.
         """
-        self.db_path = db_path
-        self.busy_timeout_ms = busy_timeout_ms
-        self.migrations_dir = migrations_dir or Path(__file__).parent / "migrations"
+        if busy_timeout_ms < 0:
+            msg = "busy_timeout_ms must not be negative"
+            raise ValueError(msg)
+        self.db_path: Path = db_path
+        self.busy_timeout_ms: int = busy_timeout_ms
+        self.migrations_dir: Path = (
+            migrations_dir or Path(__file__).parent / "migrations"
+        )
 
         self._conn: aiosqlite.Connection | None = None
-        self._write_lock = asyncio.Lock()
+        self._write_lock: asyncio.Lock = asyncio.Lock()
 
     async def connect(self) -> None:
         """Open SQLite connection, apply PRAGMAs, and run migrations."""
@@ -49,13 +55,17 @@ class Database:
             msg = "Database already connected. Call close() before reconnecting."
             raise RuntimeError(msg)
 
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(self.db_path.parent.mkdir, parents=True, exist_ok=True)
         logger.info("Connecting to SQLite: %s", self.db_path)
-        self._conn = await aiosqlite.connect(self.db_path)
+        self._conn = await aiosqlite.connect(self.db_path, isolation_level=None)
         self._conn.row_factory = aiosqlite.Row
 
-        await self._apply_pragmas()
-        await self.run_migrations()
+        try:
+            await self._apply_pragmas()
+            await self.run_migrations()
+        except BaseException:
+            await self.close()
+            raise
 
     async def close(self) -> None:
         """Close active connection if present."""
@@ -81,15 +91,20 @@ class Database:
     async def _apply_pragmas(self) -> None:
         """Apply required SQLite runtime PRAGMAs for bot workload."""
         logger.debug("Applying SQLite PRAGMAs")
-        await self.conn.execute("PRAGMA journal_mode = WAL")
-        await self.conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
-        await self.conn.execute("PRAGMA foreign_keys = ON")
-        await self.conn.execute("PRAGMA synchronous = NORMAL")
+        _ = await self.conn.execute("PRAGMA journal_mode = WAL")
+        _ = await self.conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
+        _ = await self.conn.execute("PRAGMA foreign_keys = ON")
+        _ = await self.conn.execute("PRAGMA synchronous = NORMAL")
         await self.conn.commit()
+        async with self.conn.execute("PRAGMA foreign_keys") as cursor:
+            enabled = await cursor.fetchone()
+        if enabled is None or enabled[0] != 1:
+            msg = "SQLite foreign key enforcement is unavailable"
+            raise RuntimeError(msg)
 
     async def run_migrations(self) -> None:
         """Apply SQL migrations based on `PRAGMA user_version`."""
-        available = self._discover_migrations()
+        available = await asyncio.to_thread(self._discover_migrations)
         current_version = await self._get_user_version()
         logger.info("Current schema version: %d", current_version)
 
@@ -99,7 +114,7 @@ class Database:
             return
 
         for version, file_path in pending:
-            sql = file_path.read_text(encoding="utf-8")
+            sql = await asyncio.to_thread(file_path.read_text, encoding="utf-8")
             start = time.perf_counter()
             logger.info("Applying migration %04d from %s", version, file_path.name)
 
@@ -110,7 +125,11 @@ class Database:
                     f"PRAGMA user_version = {version};\n"
                     "COMMIT;\n"
                 )
-                await self.conn.executescript(script)
+                try:
+                    _ = await self.conn.executescript(script)
+                except BaseException:
+                    await self.conn.rollback()
+                    raise
 
             elapsed_ms = (time.perf_counter() - start) * 1000
             logger.info(
@@ -135,26 +154,41 @@ class Database:
                 continue
             migrations.append((int(match.group("version")), file_path))
 
+        versions = [version for version, _ in migrations]
+        if len(set(versions)) != len(versions):
+            msg = "Duplicate migration version"
+            raise ValueError(msg)
         return sorted(migrations, key=lambda item: item[0])
 
     async def _get_user_version(self) -> int:
         """Return integer `PRAGMA user_version`."""
         async with self.conn.execute("PRAGMA user_version") as cursor:
             row = await cursor.fetchone()
-        return int(row[0]) if row is not None else 0
+        return (
+            TypeAdapter(int).validate_python(row[0], strict=True)
+            if row is not None
+            else 0
+        )
+
+    @asynccontextmanager
+    async def read_cursor(self) -> AsyncGenerator[aiosqlite.Cursor]:
+        """Keep reads outside another coroutine's uncommitted write transaction."""
+        async with self._write_lock, self.conn.cursor() as cursor:
+            yield cursor
 
     @asynccontextmanager
     async def transaction_write(
         self,
         op_name: str = "write",
-    ) -> AsyncIterator[aiosqlite.Connection]:
+    ) -> AsyncGenerator[aiosqlite.Connection]:
         """Serialize writes and execute them in `BEGIN IMMEDIATE` transaction."""
         async with self._write_lock:
             started_at = time.perf_counter()
             try:
-                await self.conn.execute("BEGIN IMMEDIATE")
+                _ = await self.conn.execute("BEGIN IMMEDIATE")
                 yield self.conn
-            except Exception as exc:
+                await self.conn.commit()
+            except BaseException as exc:
                 if (
                     isinstance(exc, aiosqlite.OperationalError)
                     and "locked" in str(exc).lower()
@@ -162,10 +196,8 @@ class Database:
                     logger.warning("Write contention during %s: %s", op_name, exc)
                 await self.conn.rollback()
                 raise
-            else:
-                await self.conn.commit()
-                logger.debug(
-                    "Write transaction '%s' committed in %.2fms",
-                    op_name,
-                    (time.perf_counter() - started_at) * 1000,
-                )
+            logger.debug(
+                "Write transaction '%s' committed in %.2fms",
+                op_name,
+                (time.perf_counter() - started_at) * 1000,
+            )

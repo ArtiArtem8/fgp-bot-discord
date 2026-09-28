@@ -6,6 +6,7 @@ local delivery service and view classes.
 
 import logging
 
+import aiosqlite
 import discord
 from discord import Interaction, app_commands
 from discord.ext import commands
@@ -43,15 +44,17 @@ class LocalCog(commands.Cog):
 
         :param FGPBot bot: The bot instance.
         """
-        self.bot = bot
-        self.delivery = LocalDeliveryService(
+        self.bot: FGPBot = bot
+        self.delivery: LocalDeliveryService = LocalDeliveryService(
             bot=bot,
             logger=logger,
             emoji_provider=self.get_random_emoji,
         )
-        self._identifier_view_factories = IdentifierViewFactories(
-            compression_option_factory=CompressionOptionView,
-            sending_confirmation_factory=SendingConfirmationView,
+        self._identifier_view_factories: IdentifierViewFactories = (
+            IdentifierViewFactories(
+                compression_option_factory=CompressionOptionView,
+                sending_confirmation_factory=SendingConfirmationView,
+            )
         )
         logger.debug("Cog initialized")
 
@@ -87,13 +90,13 @@ class LocalCog(commands.Cog):
         """
         self._log_command(interaction)
         if interaction.channel is None:
-            await interaction.response.send_message(
+            _ = await interaction.response.send_message(
                 "No channel available",
                 ephemeral=True,
             )
             return
 
-        await interaction.response.defer(thinking=True, ephemeral=True)
+        _ = await interaction.response.defer(thinking=True, ephemeral=True)
         message = await interaction.followup.send(
             f"Searching for meme... {self.get_random_emoji(interaction.guild)}",
             wait=True,
@@ -135,7 +138,7 @@ class LocalCog(commands.Cog):
             (discord.GroupChannel, discord.Thread),
         ):
             msg = f"You are not in channel {self.get_random_emoji(interaction.guild)}"
-            await interaction.response.send_message(msg, ephemeral=True)
+            _ = await interaction.response.send_message(msg, ephemeral=True)
             return
 
         if (
@@ -146,10 +149,10 @@ class LocalCog(commands.Cog):
                 "You are not in an NSFW channel. "
                 f"{self.get_random_emoji(interaction.guild)}"
             )
-            await interaction.response.send_message(msg, ephemeral=True)
+            _ = await interaction.response.send_message(msg, ephemeral=True)
             return
 
-        await interaction.response.defer(thinking=True, ephemeral=True)
+        _ = await interaction.response.defer(thinking=True, ephemeral=True)
         message = await interaction.followup.send(
             f"Searching for private... {self.get_random_emoji(interaction.guild)}",
             wait=True,
@@ -194,13 +197,13 @@ class LocalCog(commands.Cog):
         self._log_command(interaction)
 
         if interaction.user.id != self.bot.owner_id:
-            await interaction.response.send_message(
+            _ = await interaction.response.send_message(
                 "You are not in the whitelist",
                 ephemeral=True,
             )
             return
 
-        await interaction.response.defer(thinking=True)
+        _ = await interaction.response.defer(thinking=True)
         file_record: FileRecord | None = None
         message = None
 
@@ -216,13 +219,13 @@ class LocalCog(commands.Cog):
                     "File already exists in database!\n"
                     + self.delivery.format_record_display(existing),
                 )
-                await self.bot.file_manager.try_unlink(file_record.file_path)
                 return
 
-            message = await message.edit(
-                content=f"Downloaded {file.filename}\n"
-                f"Size: {self.delivery.human_readable_size(file_record.file_size)}",
+            description = (
+                f"Downloaded {file.filename}\n"
+                f"Size: {self.delivery.human_readable_size(file_record.file_size)}"
             )
+            message = await message.edit(content=description)
 
             await self.delivery.add_file_flow(
                 interaction,
@@ -235,16 +238,17 @@ class LocalCog(commands.Cog):
             if not message:
                 await interaction.followup.send(fail_message)
                 return
-            await message.edit(content=fail_message)
-        except Exception as error:
+            _ = await message.edit(content=fail_message)
+        except (OSError, RuntimeError, aiosqlite.Error, discord.HTTPException) as error:
             logger.exception("File add failed")
             fail_message = f"Failed to add file: {error!s}"
             if not message:
                 await interaction.followup.send(fail_message)
                 return
-            await message.edit(content=fail_message)
+            _ = await message.edit(content=fail_message)
+        finally:
             if file_record is not None:
-                await self.bot.file_manager.delete_file_record(file_record)
+                await self.bot.file_manager.discard_pending_file(file_record)
 
     @app_commands.command(name="r", description="Remove a file by hash (owner only)")
     @is_owner_app()
@@ -262,13 +266,13 @@ class LocalCog(commands.Cog):
         """
         self._log_command(interaction)
         if interaction.user.id != self.bot.owner_id:
-            await interaction.response.send_message(
+            _ = await interaction.response.send_message(
                 "You are not in the whitelist",
                 ephemeral=True,
             )
             return
 
-        await interaction.response.defer(thinking=True, ephemeral=True)
+        _ = await interaction.response.defer(thinking=True, ephemeral=True)
         file_record = await self.bot.file_manager.get_file_record_by_hash(file_hash)
         if not file_record:
             await interaction.followup.send(
@@ -277,38 +281,34 @@ class LocalCog(commands.Cog):
             )
             return
 
+        description = (
+            f"Found file: {file_record.file_path.name} "
+            f"{self.get_random_emoji(interaction.guild)}"
+        )
         message = await interaction.followup.send(
-            "Found file: "
-            f"{file_record.file_path.name} "
-            f"{self.get_random_emoji(interaction.guild)}",
+            description,
             wait=True,
             ephemeral=True,
         )
 
         try:
-            await self.bot.file_manager.db.delete_file_record_by_hash(file_hash)
-            response_message = f"Removed file record for `{file_hash}` from database."
             if delete_from_disk:
-                if file_record.file_path.exists():
-                    file_record.file_path.unlink()
-                    response_message += (
-                        f"\nDeleted original file: `{file_record.file_path}`"
-                    )
-                if file_record.converted_path and file_record.converted_path.exists():
-                    file_record.converted_path.unlink()
-                    response_message += (
-                        f"\nDeleted converted file: `{file_record.converted_path}`"
-                    )
+                await self.bot.file_manager.delete_file_record(file_record)
+                response_message = f"Removed file `{file_hash}` and its stored copies."
             else:
+                _ = await self.bot.file_manager.db.delete_file_record_by_hash(file_hash)
+                response_message = (
+                    f"Removed file record for `{file_hash}` from database."
+                )
                 response_message += (
                     f"\nOriginal file: `{file_record.file_path}`"
                     f"\nConverted file: `{file_record.converted_path}`"
                 )
 
-            await self.delivery.edit_message(message, content=response_message)
-        except Exception as error:
+            _ = await self.delivery.edit_message(message, content=response_message)
+        except (OSError, RuntimeError, aiosqlite.Error, discord.HTTPException) as error:
             logger.exception("Failed to remove file")
-            await self.delivery.edit_message(
+            _ = await self.delivery.edit_message(
                 message,
                 content=f"Failed to remove file: {error!s}",
             )
@@ -321,7 +321,7 @@ class LocalCog(commands.Cog):
         :param Interaction interaction: The interaction context.
         :param str identifier: File identifier to search for.
         """
-        await interaction.response.defer(thinking=True, ephemeral=True)
+        _ = await interaction.response.defer(thinking=True, ephemeral=True)
         message = await interaction.followup.send(
             f"Searching for file: {identifier}",
             wait=True,
@@ -330,14 +330,14 @@ class LocalCog(commands.Cog):
 
         records = await self.bot.file_manager.find_files(identifier)
         if not records:
-            await self.delivery.edit_message(
+            _ = await self.delivery.edit_message(
                 message,
                 content=f"File `{identifier}` not found.",
             )
             return
 
         if len(records) == 1:
-            await self.delivery.edit_message(
+            _ = await self.delivery.edit_message(
                 message,
                 embed=self.format_file_info(records[0]),
             )
@@ -345,14 +345,14 @@ class LocalCog(commands.Cog):
 
         view = FileInfoPaginationView(records, self, timeout=120)
         embed = view.get_current_embed(interaction)
-        await self.delivery.edit_message(message=message, embed=embed, view=view)
+        _ = await self.delivery.edit_message(message=message, embed=embed, view=view)
 
     @app_commands.command(name="u", description="Update file_manager")
     @is_owner_app()
     async def update(self, interaction: Interaction) -> None:
         """Update file manager by scanning for new and stale files."""
         self._log_command(interaction)
-        await interaction.response.defer(thinking=True)
+        _ = await interaction.response.defer(thinking=True)
         await self.bot.file_manager.load_all_files()
         await interaction.followup.send("Updated file_manager")
 

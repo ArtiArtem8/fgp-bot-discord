@@ -11,7 +11,7 @@ class EnvVarError(Exception):
         :type var_name: str
         """
         super().__init__(f"Missing required environment variable '{var_name}'.")
-        self.var_name = var_name
+        self.var_name: str = var_name
 
 
 class APIError(Exception):
@@ -27,10 +27,11 @@ class BotNotInitializedError(RuntimeError):
         :param resource_name: Name of the resource that wasn't initialized.
         :type resource_name: str
         """
-        super().__init__(
+        message = (
             f"{resource_name} accessed before initialization. "
-            f"Ensure setup_hook has completed successfully.",
+            "Ensure setup_hook has completed successfully."
         )
+        super().__init__(message)
 
 
 class FileTooLargeError(Exception):
@@ -42,10 +43,10 @@ class FileTooLargeError(Exception):
         :param int size_bytes: Actual file size in bytes
         :param int max_size: Maximum allowed size in bytes
         """
-        self.size_bytes = size_bytes
-        self.max_size = max_size
-        self.size_mb = size_bytes / (1024 * 1024)
-        self.max_size_mb = max_size / (1024 * 1024)
+        self.size_bytes: int = size_bytes
+        self.max_size: int = max_size
+        self.size_mb: float = size_bytes / (1024 * 1024)
+        self.max_size_mb: float = max_size / (1024 * 1024)
         msg = (
             f"File size {self.size_mb:.1f}MB exceeds limit "
             f"{self.max_size_mb:.1f}MB after compression"

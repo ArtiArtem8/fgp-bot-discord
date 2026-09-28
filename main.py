@@ -7,32 +7,34 @@ Responsible for setting up command handlers, extensions, and core bot functional
 import asyncio
 import logging
 import logging.config
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 from discord import Intents
 from discord.ext import commands
+from dotenv import load_dotenv
 
 from config import (
     DATABASE_FILE,
-    DISCORD_BOT_OWNER_ID,
     DISCORD_BOT_PREFIX,
-    DISCORD_BOT_TOKEN,
-    LOGGING_CONFIG,
+    ROOT_DIR,
+    Settings,
+    load_settings,
+    logging_config,
+    prepare_directories,
 )
 from core import (
     APIConfig,
     BotNotInitializedError,
     Database,
-    EnvVarError,
     FileManager,
     FileRepository,
     MediaAPIClient,
 )
+from core.discord_interaction_utils import report_command_error
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
 
-logging.config.dictConfig(LOGGING_CONFIG)
 logger = logging.getLogger("FGPBot")
 
 intents = Intents.all()
@@ -48,6 +50,7 @@ class FGPBot(commands.Bot):
         self._file_manager: FileManager | None = None
         self._api_client: MediaAPIClient | None = None
         super().__init__(command_prefix=DISCORD_BOT_PREFIX, intents=intents)
+        _ = self.tree.error(report_command_error)
 
     @property
     def db(self) -> Database:
@@ -101,6 +104,7 @@ class FGPBot(commands.Bot):
             raise BotNotInitializedError(msg)
         return self._api_client
 
+    @override
     async def setup_hook(self) -> None:
         """Async initialization hook for pre-connection setup."""
         try:
@@ -139,7 +143,7 @@ class FGPBot(commands.Bot):
         Closes database and API client connections safely.
         Safe to call multiple times.
         """
-        cleanup_tasks: list[Coroutine[None, None, None]] = []
+        cleanup_tasks: list[Coroutine[object, object, None]] = []
 
         if self._db is not None:
             cleanup_tasks.append(self.db.close())
@@ -158,32 +162,39 @@ class FGPBot(commands.Bot):
 
         logger.info("Resource cleanup complete")
 
+    @override
     async def close(self) -> None:
         """Override close method to ensure proper cleanup."""
         await self.cleanup_resources()
         await super().close()
 
 
-async def main() -> None:
+async def run_bot(settings: Settings) -> None:
     """Async function to start the bot and manage resources."""
     logger.info("Starting FGPBot")
 
-    if DISCORD_BOT_TOKEN is None:
-        msg = "DISCORD_BOT_TOKEN"
-        raise EnvVarError(msg)
-
     bot = FGPBot()
-    bot.owner_id = DISCORD_BOT_OWNER_ID
+    bot.owner_id = settings.owner_id
 
     async with bot:
-        await bot.start(DISCORD_BOT_TOKEN)
+        await bot.start(settings.token)
 
 
-if __name__ == "__main__":
+def main() -> int:
+    """Load configuration and own the event loop for the application."""
+    _ = load_dotenv(ROOT_DIR / ".env")
+    settings = load_settings()
+    prepare_directories()
+    logging.config.dictConfig(logging_config(settings))
     try:
-        asyncio.run(main())
+        asyncio.run(run_bot(settings))
     except KeyboardInterrupt:
         logger.info("Bot shutdown requested")
     except Exception:
         logger.exception("Fatal error occurred")
         raise
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
