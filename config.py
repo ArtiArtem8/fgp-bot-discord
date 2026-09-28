@@ -25,6 +25,7 @@ class Settings:
     owner_id: int
     log_filename: str = "fgp_bot.log"
     log_level: str = "INFO"
+    local_extensions: tuple[str, ...] = ()
 
 
 def load_settings() -> Settings:
@@ -38,7 +39,20 @@ def load_settings() -> Settings:
     if owner_id < 0 or level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
         msg = "Invalid owner ID or log level"
         raise ValueError(msg)
-    return Settings(token, owner_id, os.getenv("LOG_FILENAME", "fgp_bot.log"), level)
+    local_extensions = tuple(
+        dict.fromkeys(
+            name.strip()
+            for name in os.getenv("FGP_LOCAL_EXTENSIONS", "").split(",")
+            if name.strip()
+        )
+    )
+    return Settings(
+        token,
+        owner_id,
+        os.getenv("LOG_FILENAME", "fgp_bot.log"),
+        level,
+        local_extensions,
+    )
 
 
 def prepare_directories() -> None:

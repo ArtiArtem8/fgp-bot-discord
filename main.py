@@ -38,17 +38,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger("FGPBot")
 
 intents = Intents.all()
+DEFAULT_EXTENSIONS = (
+    "cogs.local_cog",
+    "cogs.api_cog",
+    "cogs.listener_cog",
+    "cogs.no_prefix_cog",
+)
 
 
 class FGPBot(commands.Bot):
     """Core bot instance for handling Discord interactions and commands."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, local_extensions: tuple[str, ...] = ()) -> None:
         """Initialize the bot instance with configured settings and file manager."""
         self._db: Database | None = None
         self._file_repo: FileRepository | None = None
         self._file_manager: FileManager | None = None
         self._api_client: MediaAPIClient | None = None
+        self._extensions_to_load: tuple[str, ...] = tuple(
+            dict.fromkeys((*DEFAULT_EXTENSIONS, *local_extensions))
+        )
         super().__init__(command_prefix=DISCORD_BOT_PREFIX, intents=intents)
         _ = self.tree.error(report_command_error)
 
@@ -119,13 +128,7 @@ class FGPBot(commands.Bot):
             self._file_repo = FileRepository(self.db)
             self._file_manager = FileManager(self.file_repo)
 
-            extensions = [
-                "cogs.local_cog",
-                "cogs.api_cog",
-                "cogs.listener_cog",
-                "cogs.no_prefix_cog",
-            ]
-            for extension in extensions:
+            for extension in self._extensions_to_load:
                 await self.load_extension(extension)
                 logger.debug("Loaded extension: %s", extension)
             logger.info("Setup complete")
@@ -173,7 +176,7 @@ async def run_bot(settings: Settings) -> None:
     """Async function to start the bot and manage resources."""
     logger.info("Starting FGPBot")
 
-    bot = FGPBot()
+    bot = FGPBot(local_extensions=settings.local_extensions)
     bot.owner_id = settings.owner_id
 
     async with bot:

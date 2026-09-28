@@ -60,11 +60,20 @@ catch up; a configured matrix is not evidence of a successful CI run.
 - Selection and history updates for `/e` are serialized per chat. Failed sends do
   not enter history, and the same file may be sent to a different chat.
 - Duplicate uploads resolve to one stored copy. File deletion errors retain the
-  database record. Writes and reads share transaction ownership on SQLite;
+  database record, including failure deleting the second copy or committing the
+  deletion. Retrying finishes removal of the remaining copies; already missing
+  files are accepted. Filesystem changes and database deletion are not atomic.
+  Database errors are reported as failures, distinct from an already absent record.
+  Writes and reads share transaction ownership on SQLite;
   cancellation and commit failures roll back before reusing the connection.
 - A completed confirmation cannot be changed by a queued second click. Stale tag
   search results cannot replace a newer query. Command errors resolve the pending
   interaction without revealing exception details.
+- Local random selection scans every candidate for a ready original or complete
+  conversion before attempting compression. Compression is limited to four files
+  per request. Preparation failure is reported separately from an empty library.
+- Compression owns its temporary and reserved output paths until metadata is
+  complete. Cancellation waits for active finalization before removing its output.
 
 Discord and SQLite do not share a transaction. A process crash or ambiguous
 network timeout during upload cannot provide an exactly-once delivery guarantee.
@@ -73,7 +82,10 @@ The in-memory locks/history coordinate one process, not multiple bot instances.
 ## Local drafts
 
 `reshalo` and `weather` are unfinished local features, outside the release checks
-and commit candidate. Keep their Python files, weather migration and local
-extension registration out of commits. `AGENTS.md` is local guidance excluded
+and commits. Standard startup loads only the four extensions in `DEFAULT_EXTENSIONS`.
+To activate additional trusted local modules, set `FGP_LOCAL_EXTENSIONS` to their
+comma-separated import names in the ignored `.env`. Environment values take priority.
+Keep the draft Python files, weather migration and local configuration out of commits.
+`AGENTS.md` is local guidance excluded
 through `.git/info/exclude`. Tests use temporary files and databases; they do not
 connect to the live bot or use its tokens and media library.

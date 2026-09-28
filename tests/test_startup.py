@@ -162,8 +162,13 @@ def test_main_loads_environment_before_running(
 
 
 @pytest.mark.parametrize("fail_extension", [True, False])
+@pytest.mark.parametrize("local_extensions", [(), ("cogs.api_cog",)])
 async def test_setup_and_resource_cleanup(
-    *, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_extension: bool
+    *,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_extension: bool,
+    local_extensions: tuple[str, ...],
 ) -> None:
     """Setup initializes shared resources and closes them on partial failure."""
     close_api = AsyncMock()
@@ -179,7 +184,7 @@ async def test_setup_and_resource_cleanup(
 
     monkeypatch.setattr(main, "MediaAPIClient", make_client)
     monkeypatch.setattr(main, "DATABASE_FILE", tmp_path / "test.db")
-    bot = FGPBot()
+    bot = FGPBot(local_extensions=local_extensions)
     monkeypatch.setattr(
         bot,
         "load_extension",
@@ -196,9 +201,46 @@ async def test_setup_and_resource_cleanup(
             with pytest.raises(RuntimeError, match="not connected"):
                 _ = bot.db.conn
         else:
+            # Exercise Discord's real import and registration path on normal startup.
+            monkeypatch.delattr(bot, "load_extension")
             await bot.setup_hook()
             assert bot.api_client is client
             assert bot.file_manager.db is bot.file_repo
             assert bot.file_repo.database is bot.db
+            assert tuple(bot.extensions) == main.DEFAULT_EXTENSIONS
     finally:
         await bot.close()
+
+
+def test_local_extension_configuration(*, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Optional local modules are explicit, ordered and deduplicated."""
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+    monkeypatch.setenv("DISCORD_BOT_OWNER_ID", "123")
+    monkeypatch.setenv("LOG_LEVEL", "INFO")
+    monkeypatch.delenv("FGP_LOCAL_EXTENSIONS", raising=False)
+    assert not config.load_settings().local_extensions
+    monkeypatch.setenv(
+        "FGP_LOCAL_EXTENSIONS", " local.extra, , local.other,local.extra "
+    )
+    assert config.load_settings().local_extensions == ("local.extra", "local.other")
+
+
+async def test_run_bot_passes_optional_extensions(
+    *, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The entry point forwards configured local modules to the bot constructor."""
+    received: list[tuple[str, ...]] = []
+
+    def build(*, local_extensions: tuple[str, ...]) -> FGPBot:
+        bot = FGPBot(local_extensions=local_extensions)
+        received.append(local_extensions)
+        return bot
+
+    monkeypatch.setattr(main, "FGPBot", build)
+    monkeypatch.setattr(FGPBot, "start", AsyncMock())
+    await main.run_bot(
+        config.Settings(
+            "test-token", 123, local_extensions=("local.extra", "cogs.api_cog")
+        )
+    )
+    assert received == [("local.extra", "cogs.api_cog")]
