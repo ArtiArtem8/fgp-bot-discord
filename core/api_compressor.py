@@ -49,7 +49,7 @@ class ApiCompressor:
     def __init__(self, config: CompressorConfig | None = None) -> None:
         """Initialize with config (defaults from config.py if None).
 
-        :param CompressorConfig | None config: Optional config for DI/testing
+        :param config: Temporary directory and delivery size limit.
         """
         self._config: CompressorConfig = config or CompressorConfig()
 

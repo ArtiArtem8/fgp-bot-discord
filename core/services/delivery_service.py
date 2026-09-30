@@ -1,8 +1,4 @@
-"""Service layer for local file delivery workflows.
-
-This module contains business logic previously embedded in the local cog:
-file selection, size handling, compression orchestration, and message updates.
-"""
+"""Select local media, coordinate delivery and record successful guild sends."""
 
 import asyncio
 import contextlib

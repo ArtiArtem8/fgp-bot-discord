@@ -6,12 +6,14 @@ import logging
 import math
 import os
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 from PIL import Image, ImageOps
 
 from utils import get_file_size
 from utils.media_limits import media_work_slot
+from utils.task_utils import finish_owned_task
 
 logger = logging.getLogger(__name__)
 MEDIA_TIMEOUT = 300.0
@@ -21,7 +23,7 @@ WEBM_AUDIO_CODECS = frozenset({"libopus", "opus", "vorbis"})
 
 
 async def run_media_command(
-    command: list[str], deadline_seconds: float = MEDIA_TIMEOUT
+    command: Sequence[str], deadline_seconds: float = MEDIA_TIMEOUT
 ) -> bytes:
     """Run a media tool, reaping the child on timeout, cancellation, or failure.
 
@@ -45,7 +47,7 @@ async def run_media_command(
         if process.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
-        _ = await asyncio.shield(communication)
+        _ = await finish_owned_task(communication)
         raise
     if process.returncode != 0:
         detail = stderr.decode(errors="replace")
@@ -141,10 +143,10 @@ async def _reserve_output_async(source: Path, suffix: str) -> Path:
         asyncio.to_thread(_reserve_output, source, suffix)
     )
     try:
-        return await asyncio.shield(reservation)
+        return await finish_owned_task(reservation)
     except asyncio.CancelledError:
-        output = await reservation
-        await asyncio.to_thread(output.unlink, missing_ok=True)
+        if not reservation.cancelled() and reservation.exception() is None:
+            await asyncio.to_thread(reservation.result().unlink, missing_ok=True)
         raise
 
 
@@ -309,12 +311,9 @@ async def _compress_static_image(input_path: Path, target_size: int) -> Path:
         asyncio.to_thread(_compress_pillow, input_path, output, target_size)
     )
     try:
-        await asyncio.shield(worker)
+        await finish_owned_task(worker)
     except BaseException:
-        try:
-            await worker
-        finally:
-            await asyncio.to_thread(output.unlink, missing_ok=True)
+        await asyncio.to_thread(output.unlink, missing_ok=True)
         raise
     return output
 

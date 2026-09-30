@@ -1,5 +1,6 @@
 """Interactive view components for local content workflows."""
 
+from collections.abc import Sequence
 from typing import Literal, Protocol, override
 
 import discord
@@ -8,32 +9,16 @@ from discord import Interaction, ui
 from core.models import FileRecord
 
 
-# The view requires only embed formatting from this dependency.
-# pylint: disable-next=too-few-public-methods
-class FileInfoFormatterProtocol(Protocol):
-    """Protocol for objects that can format file info embeds."""
+class FileInfoPresenterProtocol(Protocol):
+    """Formatting and emoji selection required by file-info pagination."""
 
     def format_file_info(self, file_record: FileRecord) -> discord.Embed:
         """Build embed for a given file record."""
         ...
 
-
-# The view requires only emoji selection from this dependency.
-# pylint: disable-next=too-few-public-methods
-class EmojiProviderProtocol(Protocol):
-    """Protocol for objects that can return random emoji strings."""
-
     def get_random_emoji(self, guild: discord.Guild | None) -> str:
         """Return random emoji text for a guild context."""
         ...
-
-
-class FileInfoPresenterProtocol(
-    FileInfoFormatterProtocol,
-    EmojiProviderProtocol,
-    Protocol,
-):
-    """Protocol combining dependencies for file info pagination view."""
 
 
 class DecisionView(ui.View):
@@ -131,13 +116,13 @@ class FileInfoPaginationView(ui.View):
 
     def __init__(
         self,
-        records: list[FileRecord],
+        records: Sequence[FileRecord],
         presenter: FileInfoPresenterProtocol,
         timeout: float = 120,
     ) -> None:
         """Initialize pagination view.
 
-        :param list[FileRecord] records: File records to paginate.
+        :param records: File records; membership is snapshotted for pagination.
         :param FileInfoPresenterProtocol presenter: Presenter for embed + emoji.
         :param float timeout: Timeout in seconds.
         """
@@ -145,7 +130,7 @@ class FileInfoPaginationView(ui.View):
         if not records:
             msg = "Pagination requires at least one file record"
             raise ValueError(msg)
-        self.records: list[FileRecord] = records
+        self.records: tuple[FileRecord, ...] = tuple(records)
         self.presenter: FileInfoPresenterProtocol = presenter
         self.current_index: int = 0
 

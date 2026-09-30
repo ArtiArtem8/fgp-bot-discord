@@ -16,7 +16,7 @@ from core.exceptions import APIError
 from core.models.enums import Category
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     from core.models import Tag, TagResponse
 
@@ -44,13 +44,13 @@ class CategorySelect(discord.ui.Select["TagSearchView"]):
 
     def __init__(
         self,
-        options: list[discord.SelectOption],
+        options: Sequence[discord.SelectOption],
         action: Callable[[Interaction], Awaitable[None]],
     ) -> None:
         """Initialize the category menu and its async action."""
         super().__init__(
             placeholder="Filter by Category",
-            options=options,
+            options=list(options),
             min_values=1,
             max_values=1,
             row=0,
@@ -215,7 +215,13 @@ class TagSearchView(discord.ui.View):
                 self._populate_embed(embed, results)
                 _ = embed.set_footer(text=f"Page {self.page} | Use * for wildcards")
                 _ = await interaction.edit_original_response(embed=embed, view=self)
-        except (APIError, aiohttp.ClientError, ValueError, discord.HTTPException):
+        except (
+            APIError,
+            aiohttp.ClientError,
+            TimeoutError,
+            ValueError,
+            discord.HTTPException,
+        ):
             logger.exception("Error updating tag view")
             if revision == self._revision:
                 with contextlib.suppress(discord.HTTPException):

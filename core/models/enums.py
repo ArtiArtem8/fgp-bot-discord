@@ -45,7 +45,6 @@ class FileType(StrEnum):
     :param JPG: Posts that are JPG, a type of image
     :param PNG: Posts that are PNG, a type of image
     :param GIF: Posts that are GIF, a type of image (may be animated)
-    :param SWF: Posts that are Flash, a format used for animation
     :param WEBM: Posts that are WebM, a type of video
     """
 
@@ -106,8 +105,6 @@ class SortOrder(StrEnum):
 
 class DateRange(StrEnum):
     """Represents date ranges for filtering posts.
-
-    Simple time period
 
     :param DAY: Posts from the last day
     :param WEEK: Posts from the last 7 days

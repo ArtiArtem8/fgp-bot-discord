@@ -8,7 +8,7 @@ import asyncio
 import base64
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Self
@@ -33,7 +33,7 @@ type QueueRequest = tuple[str, Mapping[str, str | int], asyncio.Future[ResponseR
 class ContentParams:
     """Class to hold the parameters for fetching content from the API.
 
-    :param list[str] | None tags: List of tags to filter posts (default: None)
+    :param tags: Optional sequence of tags to filter posts.
     :param Rating | None rating: Content rating filter (default: None)
     :param FileType | None file_type: File type filter (default: None)
     :param SortOrder | None sort_order: Sort order for posts (default: None)
@@ -41,7 +41,7 @@ class ContentParams:
     :param int | None max_filesize_mb: Maximum file size in MB (default: None)
     """
 
-    tags: list[str] | None = None
+    tags: Sequence[str] | None = None
     rating: Rating | None = None
     file_type: FileType | None = None
     sort_order: SortOrder | None = None
@@ -53,7 +53,7 @@ class ContentParams:
 
         :return str: formatted tags string
         """
-        tags = self.tags.copy() if self.tags else []
+        tags = list(self.tags) if self.tags else []
 
         # Add new filters
         if self.rating:
@@ -207,7 +207,7 @@ class MediaAPIClient:
     def _create_headers(self) -> dict[str, str]:
         """Create headers for API requests, including authentication.
 
-        :return Dict[str, str]: Headers with User-Agent and Authorization
+        :return: Headers with User-Agent and Authorization.
         :raises ValueError: If username or API key is missing
         """
         auth: str = base64.b64encode(
@@ -279,7 +279,7 @@ class MediaAPIClient:
         """Process a single API request and set the result on the future.
 
         :param str url: The API endpoint URL
-        :param dict[str, Any] params: Query parameters for the request
+        :param params: Query parameters for the request.
         :param asyncio.Future future: Future to set the result or exception
         """
         logger.debug("Processing request: %s", url)
@@ -417,7 +417,7 @@ class MediaAPIClient:
         """Enqueue a request and await the response.
 
         :param str endpoint: API endpoint (e.g., "posts.json")
-        :param dict[str, Any] params: Query parameters for the request
+        :param params: Query parameters for the request.
         :return ResponseData: Processed API response
         :raises APIError: If the API status code indicates an error
         :raises ClientConnectorError: If cannot connect to the API

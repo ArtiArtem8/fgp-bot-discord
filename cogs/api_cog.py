@@ -70,7 +70,7 @@ class ApiCog(commands.Cog):
         """Return a channel that can accept fallback messages.
 
         :param Interaction interaction: Interaction to inspect.
-        :return FallbackMessageable | None: Messageable channel or None.
+        :return: Messageable channel or None.
         """
         channel = interaction.channel
         if isinstance(channel, discord.abc.Messageable):
@@ -204,7 +204,7 @@ class ApiCog(commands.Cog):
         return False
 
     async def _validate_context(self, interaction: Interaction) -> bool:
-        """Validate the command context (Channel type, NSFW, Whitelist).
+        """Require a DM or an NSFW channel, excluding group DMs and threads.
 
         Sends an ephemeral error message if validation fails.
 
@@ -237,7 +237,7 @@ class ApiCog(commands.Cog):
         interaction: Interaction,
         error: Exception,
     ) -> None:
-        """Handle exceptions during API interaction with robust fallback.
+        """Report API failures through the interaction or available channel.
 
         :param Interaction interaction: The interaction context.
         :param Exception error: The exception that occurred.

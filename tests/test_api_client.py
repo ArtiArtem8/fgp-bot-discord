@@ -1,7 +1,7 @@
 """API queue, validation and lifecycle tests without network access."""
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
@@ -201,16 +201,16 @@ async def test_deadline_and_late_response(
     assert (await api.get_content()).posts == []
 
 
-def test_content_filters_do_not_mutate_input() -> None:
+@pytest.mark.parametrize("tags", [["cat"], ("cat",)])
+def test_content_filters_do_not_mutate_input(*, tags: Sequence[str]) -> None:
     """All filters compose deterministically without changing the supplied tags."""
-    tags = ["cat"]
     params = ContentParams(
         tags, Rating.SAFE, FileType.PNG, SortOrder.ID, DateRange.WEEK, 2
     )
     assert (
         params.build_tags() == "cat rating:s type:png order:id date:week filesize:<=2MB"
     )
-    assert tags == ["cat"]
+    assert tuple(tags) == ("cat",)
     assert ContentParams().build_tags() == ""
 
 

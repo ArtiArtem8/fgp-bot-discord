@@ -19,11 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 async def hash_file(file_path: Path, chunk_size: int = DEFAULT_CHUNK_SIZE) -> str:
-    """Calculate the hash of the file asynchronously.
-
-    Do not use this function too often, as it can be slow.
-    Your disk/OS is your bottleneck.
-    The difference in speed of different hashing algorithms is negligible.
+    """Calculate SHA-256 while reading bounded chunks asynchronously.
 
     :param Path file_path: The path to the file to hash.
     :param int chunk_size: Size of chunks to read into memory (default: 64KB).

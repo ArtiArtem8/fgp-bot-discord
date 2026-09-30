@@ -1,10 +1,4 @@
-"""File management system for synchronizing directory contents with a database.
-
-This module provides functionality to track files in specified directories,
-record their metadata in a database, and detect new or duplicate files using
-hash-based comparisons. It's designed to handle asynchronous file operations
-and maintain consistency between disk contents and database records.
-"""
+"""Synchronize local media, stage uploads and publish owned conversions."""
 
 import asyncio
 import contextlib
@@ -12,6 +6,7 @@ import logging
 import random
 import secrets
 from collections import defaultdict
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from weakref import WeakValueDictionary
@@ -25,7 +20,6 @@ from core.repositories import FileRepository
 from core.services.file_variants import available_file_path
 from utils import (
     file_exists,
-    get_count_of_files,
     get_file_size,
     get_files,
     hash_file,
@@ -40,27 +34,12 @@ logger = logging.getLogger("FileManager")
 
 
 class FileManager:
-    """Manages synchronization between file directories and a database.
-
-    This class handles the detection of new files, hash-based duplicate checking,
-    and maintaining consistent records in the associated database. It operates
-    on predefined directory categories specified in CATEGORY_MAP.
-
-    Attributes:
-        db: Database interface for storing and querying file records
-
-    """
+    """Coordinate scans, uploads, conversions and deletion in one process."""
 
     def __init__(self, db: FileRepository) -> None:
-        """Initialize the FileManager with a database connection.
+        """Bind media workflows to an initialized repository.
 
-        :param FileRepository db: Configured repository instance.
-                  The manager will use this connection for all database operations.
-
-        .. note::
-            The FileManager does not manage the database connection lifecycle -
-            the provided database should already be properly initialized.
-
+        :param db: Repository whose connection lifetime belongs to the caller.
         """
         self.db: FileRepository = db
         self._mutation_lock: asyncio.Lock = asyncio.Lock()
@@ -101,7 +80,7 @@ class FileManager:
 
         Also removes files from the database that are no longer present on disk.
 
-        Remain files if a converted version exists but the original is lost.
+        Retain records with a live conversion or an unavailable media directory.
         """
         logger.info("Initiating file database synchronization")
 
@@ -136,7 +115,7 @@ class FileManager:
     ) -> list[FileRecord]:
         """Process a directory recursively and return new file records.
 
-        if a file exists in the database but not on disk, it will be deleted from the db
+        Retain missing originals when their conversion is available.
 
         :param Path directory: Directory path to process
         :param str category: Category of the directory
@@ -151,14 +130,7 @@ class FileManager:
             return []
 
         existing_db_paths = set(await self.db.get_all_filepaths_of_category(category))
-        disk_count = await get_count_of_files(directory)
-        db_count = await self.db.get_count_of_type(category)
         new_records: list[FileRecord] = []
-
-        if disk_count == db_count:
-            logger.warning("Directory %s - file counts match", category)
-        else:
-            logger.debug("Mismatch detected: DB=%d, Disk=%d", db_count, disk_count)
 
         disk_paths: set[Path] = set()
         async for file_path in get_files(directory):
@@ -207,10 +179,10 @@ class FileManager:
             if old and old.converted_path is not None:
                 await self._discard_unreferenced(old.converted_path)
 
-    def _deduplicate_records(self, records: list[FileRecord]) -> list[FileRecord]:
+    def _deduplicate_records(self, records: Iterable[FileRecord]) -> list[FileRecord]:
         """Remove duplicate records based on file hash.
 
-        :param list[FileRecord] records: List of file records to deduplicate
+        :param records: File records to deduplicate in encounter order.
         :return list[FileRecord]: List of unique file records
         """
         hash_groups: dict[str, list[FileRecord]] = defaultdict(list)
@@ -225,21 +197,21 @@ class FileManager:
 
         return unique_records
 
-    def _log_duplicates(self, file_hash: str, group: list[FileRecord]) -> None:
+    def _log_duplicates(self, file_hash: str, group: Sequence[FileRecord]) -> None:
         """Log detailed information about duplicate files.
 
         :param str file_hash: Hash of the duplicate files
-        :param list[FileRecord] group: List of duplicate file records
+        :param group: Nonempty sequence of duplicate file records.
         """
         logger.warning("Duplicate files found with hash %s:", file_hash)
         for record in group:
             logger.warning("  - %s (Category: %s)", record.file_path, record.category)
         logger.info("Keeping first occurrence: %s", group[0].file_path)
 
-    async def _process_final_records(self, records: list[FileRecord]) -> None:
+    async def _process_final_records(self, records: Sequence[FileRecord]) -> None:
         """Insert the final list of new unique file records into the database.
 
-        :param list[FileRecord] records: List of file records to insert
+        :param records: New file records to insert.
         """
         if not records:
             logger.info("All potential files already exist in database")
@@ -391,19 +363,10 @@ class FileManager:
                 self._finish_compression(record, compressed_path)
             )
             try:
-                return await asyncio.shield(task)
+                return await finish_owned_task(task)
             except asyncio.CancelledError:
-                try:
-                    completed = await task
-                # This task belongs to the cancelled operation; report its failure
-                # without replacing the caller's cancellation with a cleanup error.
-                # pylint: disable-next=broad-exception-caught
-                except Exception:
-                    logger.exception(
-                        "Compression finalization failed during cancellation"
-                    )
-                else:
-                    await self.try_unlink(completed.file_path)
+                if not task.cancelled() and task.exception() is None:
+                    await self.try_unlink(task.result().file_path)
                 raise
 
         except (OSError, ValueError, RuntimeError):
@@ -670,7 +633,8 @@ class FileManager:
     async def find_file(self, file_id: str, category: str) -> FileRecord | None:
         """Find a file by its identifier and category.
 
-        Returns if exactly one match is found else None.
+        Prefer an exact original or conversion hash. Otherwise require a single
+        filename match.
 
         :param str file_id: The file identifier (hash or filename)
         :param str category: The category of the file
@@ -678,9 +642,10 @@ class FileManager:
         """
         records = await self.find_files(file_id, category)
 
-        # prioritize exact hash match
-        if any((record := r).file_hash == file_id for r in records):
-            return record
+        # Exact content identifiers take precedence over partial filenames.
+        for record in records:
+            if file_id in (record.file_hash, record.converted_hash):
+                return record
         if len(records) > 1:
             logger.warning(
                 "Found multiple files with the same filename: %s",

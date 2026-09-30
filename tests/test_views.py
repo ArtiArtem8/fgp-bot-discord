@@ -73,7 +73,9 @@ async def test_file_pagination_wraps_and_stops(
 ) -> None:
     """Pagination displays the right footer and removes controls when stopped."""
     presenter = LocalCog(double(FGPBot, emojis=[]))
-    view = FileInfoPaginationView([sample_file_record, sample_file_record], presenter)
+    records = [sample_file_record, sample_file_record]
+    view = FileInfoPaginationView(records, presenter)
+    records.clear()
     harness = InteractionHarness()
     assert "Page 1/2" in (view.get_current_embed(harness.interaction).footer.text or "")
     for label, expected in (
@@ -182,3 +184,18 @@ async def test_slow_tag_result_cannot_replace_new_search() -> None:
     assert isinstance(embed, discord.Embed)
     assert embed.fields[0].name == "new"
     view.stop()
+
+
+async def test_tag_view_reports_request_timeout() -> None:
+    """An acknowledged search timeout produces a private failure response."""
+    view = TagSearchView(
+        double(MediaAPIClient, get_tags=AsyncMock(side_effect=TimeoutError()))
+    )
+    harness = InteractionHarness()
+    try:
+        await view.update_display(harness.interaction)
+        harness.followup.assert_awaited_once_with(
+            "Failed to update tags.", ephemeral=True
+        )
+    finally:
+        view.stop()

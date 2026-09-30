@@ -1,0 +1,159 @@
+"""Repeated cancellation retains ownership until native filesystem work finishes."""
+
+import asyncio
+import threading
+from asyncio.subprocess import Process
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from core.models import FileRecord
+from core.repositories import FileRepository
+from core.services import file_manager as manager_module
+from core.services.file_manager import FileManager
+from tests.doubles import double
+from utils import compress_utils as media
+
+
+async def cancel_and_checkpoint[T](task: asyncio.Task[T]) -> None:
+    """Deliver cancellation before returning control to the test."""
+    checkpoint = asyncio.Event()
+    _ = task.cancel()
+    _ = asyncio.get_running_loop().call_soon(checkpoint.set)
+    _ = await checkpoint.wait()
+
+
+@pytest.mark.parametrize("stage", ["reservation", "encoding"])
+async def test_repeated_cancellation_waits_for_image_worker(
+    *, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """A second cancellation cannot detach a writer or leave its late output."""
+    source = tmp_path / "source.png"
+    _ = source.write_bytes(b"original")
+    entered, release, finished = asyncio.Event(), threading.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def write_after_release(output: Path) -> None:
+        try:
+            _ = loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5), "worker release timed out"
+            _ = output.write_bytes(b"converted")
+        finally:
+            finished.set()
+
+    def reserve(path: Path, suffix: str) -> Path:
+        output = path.with_name(f"{path.stem}_compressed{suffix}")
+        write_after_release(output)
+        return output
+
+    def encode(_path: Path, output: Path, _target: int) -> None:
+        write_after_release(output)
+
+    monkeypatch.setattr(
+        media,
+        "_reserve_output" if stage == "reservation" else "_compress_pillow",
+        reserve if stage == "reservation" else encode,
+    )
+    task = asyncio.create_task(media.compress_image(source, 100))
+    try:
+        async with asyncio.timeout(5):
+            _ = await entered.wait()
+            await cancel_and_checkpoint(task)
+            await cancel_and_checkpoint(task)
+            assert not task.done(), "resource owner detached from its active worker"
+            release.set()
+            (result,) = await asyncio.gather(task, return_exceptions=True)
+            assert isinstance(result, asyncio.CancelledError)
+    finally:
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 5)
+        _ = await asyncio.gather(task, return_exceptions=True)
+    assert source.read_bytes() == b"original"
+    entries = await asyncio.to_thread(lambda: list(tmp_path.iterdir()))
+    assert entries == [source]
+
+
+async def test_repeated_cancellation_waits_for_conversion_move(
+    *,
+    tmp_path: Path,
+    database: FileRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_file_record: FileRecord,
+) -> None:
+    """Finalization cannot publish an orphan after its owner has cancelled."""
+    source, intermediate = tmp_path / "source.png", tmp_path / "intermediate.png"
+    _ = source.write_bytes(b"original")
+    _ = intermediate.write_bytes(b"converted")
+    sample_file_record.file_path = source
+    sample_file_record.file_size = 8
+    entered, release, finished = asyncio.Event(), threading.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    replace = Path.replace
+
+    def blocked_move(path: Path, destination: Path) -> Path:
+        try:
+            _ = loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5), "worker release timed out"
+            return replace(path, destination)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(Path, "replace", blocked_move)
+    monkeypatch.setattr(manager_module, "CONVERTED_DIR", tmp_path / "converted")
+    monkeypatch.setattr(
+        manager_module, "compress_image", AsyncMock(return_value=intermediate)
+    )
+    task = asyncio.create_task(FileManager(database).compress_file(sample_file_record))
+    try:
+        async with asyncio.timeout(5):
+            _ = await entered.wait()
+            await cancel_and_checkpoint(task)
+            await cancel_and_checkpoint(task)
+            assert not task.done(), "finalization detached from its filesystem worker"
+            release.set()
+            (result,) = await asyncio.gather(task, return_exceptions=True)
+            assert isinstance(result, asyncio.CancelledError)
+    finally:
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 5)
+        _ = await asyncio.gather(task, return_exceptions=True)
+    assert source.read_bytes() == b"original"
+    assert not intermediate.exists()
+    assert not list((tmp_path / "converted").rglob("*.png"))
+
+
+async def test_repeated_cancellation_waits_for_process_reaping(
+    *, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The process owner waits for killed-child pipe draining after repeated cancel."""
+    entered, killed, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def communicate() -> tuple[bytes, bytes]:
+        entered.set()
+        _ = await release.wait()
+        return b"", b""
+
+    process = double(
+        Process,
+        returncode=None,
+        communicate=communicate,
+        kill=MagicMock(side_effect=killed.set),
+    )
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", AsyncMock(return_value=process)
+    )
+    task = asyncio.create_task(media.run_media_command(["encoder"]))
+    try:
+        async with asyncio.timeout(5):
+            _ = await entered.wait()
+            await cancel_and_checkpoint(task)
+            _ = await killed.wait()
+            await cancel_and_checkpoint(task)
+            assert not task.done(), "child pipe draining was abandoned"
+            release.set()
+            (result,) = await asyncio.gather(task, return_exceptions=True)
+            assert isinstance(result, asyncio.CancelledError)
+    finally:
+        release.set()
+        _ = await asyncio.gather(task, return_exceptions=True)

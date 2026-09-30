@@ -13,6 +13,8 @@ from pydantic import TypeAdapter
 from core.models import FileRecord
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from core.db import Database
 
 logger = logging.getLogger("FileRepository")
@@ -39,11 +41,7 @@ class FileRepository:
     async def insert_file_record(self, file_record: FileRecord) -> None:
         """Insert a new file record into the file_tracking table.
 
-        This method takes a FileRecord object and inserts its data into the
-        database. The fields inserted include guild ID, original file path,
-         file hash, file size, converted file path, converted file
-        hash, converted file size, send count, creation timestamp, and last
-        sent timestamp.
+        Guild delivery counters are stored separately in guild_file_usage.
 
         :param file_record: The FileRecord object containing the
             data to be inserted into the database.
@@ -75,20 +73,15 @@ class FileRepository:
         async with self.database.transaction_write("insert_file_record") as conn:
             _ = await conn.execute(sql, values)
 
-    async def insert_file_records(self, file_records: list[FileRecord]) -> None:
+    async def insert_file_records(self, file_records: Iterable[FileRecord]) -> None:
         """Insert multiple file records into the file_tracking table.
 
-        This method takes a list of FileRecord objects and inserts their data into the
-        database in a single batch operation.
-        The fields inserted include guild ID, original file path, filename, file hash,
-        file size, converted file path, converted file hash,converted file size,
-        send count, creation timestamp, and last sent timestamp.
+        The whole batch commits in one transaction; duplicate hashes fail the batch.
 
-        :param file_records: A list of FileRecord objects containing the data to be
-                            inserted into the database.
-        :type file_records: List[FileRecord]
+        :param file_records: Records consumed once before starting the transaction.
         """
-        if not file_records:
+        data_to_insert = [self._serialize_insert_record(rec) for rec in file_records]
+        if not data_to_insert:
             return
 
         sql = """
@@ -114,7 +107,6 @@ class FileRepository:
             )
         """
 
-        data_to_insert = [self._serialize_insert_record(rec) for rec in file_records]
         async with self.database.transaction_write("insert_file_records") as conn:
             _ = await conn.executemany(sql, data_to_insert)
 

@@ -106,6 +106,27 @@ async def test_download_collision_then_add_and_lookup(
     assert not record.file_path.exists()
 
 
+async def test_converted_hash_wins_over_matching_filename(
+    *, manager: FileManager, tmp_path: Path, sample_file_record: FileRecord
+) -> None:
+    """An exact conversion hash takes precedence over a partial filename match."""
+    sample_file_record.conversion = FileConversion(
+        file_path=tmp_path / "converted.png", file_hash="converted-hash", file_size=2
+    )
+    other = FileRecord(
+        file_path=tmp_path / "converted-hash-other.png",
+        file_hash="other-hash",
+        file_size=5,
+        category="meme",
+        created_at=sample_file_record.created_at,
+    )
+    await manager.db.insert_file_records(iter((sample_file_record, other)))
+    found = await manager.find_file("converted-hash", "meme")
+    assert found is not None
+    assert found.file_hash == sample_file_record.file_hash
+    assert found.conversion == sample_file_record.conversion
+
+
 async def test_duplicate_upload_preserves_stored_copy(*, manager: FileManager) -> None:
     """Deduplication removes only the redundant new file."""
     attachment = double(
