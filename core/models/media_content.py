@@ -1,66 +1,112 @@
 """Media API response models."""
 
-from __future__ import annotations
+from dataclasses import dataclass
+from typing import Literal
+from urllib.parse import urlsplit
 
-from typing import Literal, Self, override
+from pydantic import AliasPath, BaseModel, Field, TypeAdapter, field_validator
 
-from pydantic import AliasPath, BaseModel, Field, TypeAdapter
-
-from core.models.enums import Category  # noqa: TC001
-
-
-class MediaFile(BaseModel):
-    """Represents media file details from remote API response."""
-
-    size: int = Field(..., strict=True, ge=0, description="File size in bytes")
-    hash: str = Field(
-        ..., strict=True, min_length=1, max_length=64, validation_alias="md5"
-    )
-    url: str = Field(strict=True, min_length=1)
-    extension: str = Field(..., strict=True, min_length=1, validation_alias="ext")
+from core.models.enums import Category
 
 
-class MediaContent(BaseModel):
+@dataclass(frozen=True, slots=True)
+class MediaFile:
+    """Downloadable original with the metadata used by media delivery."""
+
+    size: int
+    hash: str
+    url: str
+    extension: str
+
+
+@dataclass(frozen=True, slots=True)
+class MediaContent:
     """Normalized media content payload."""
 
-    content_id: int = Field(..., strict=True, gt=0, validation_alias="id")
+    content_id: int
     file: MediaFile
-    sample_url: str | None = Field(None, validation_alias=AliasPath("sample", "url"))
-    preview_url: str | None = Field(None, validation_alias=AliasPath("preview", "url"))
     rating: Literal["s", "q", "e"]
-    tags: dict[str, list[str]] = Field(default_factory=dict, repr=False)
 
 
-class ContentResponse(BaseModel):
-    """Container for list-style media content responses."""
+def is_media_url(url: str) -> bool:
+    """Check for an absolute HTTPS URL without embedded credentials."""
+    try:
+        parsed = urlsplit(url)
+        return (
+            parsed.scheme == "https"
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and (parsed.port is None or parsed.port > 0)
+        )
+    except ValueError:
+        return False
 
-    posts: list[MediaContent]
+
+class _PostPayload(BaseModel):
+    """Fields consumed from one post in the remote response."""
+
+    content_id: int = Field(strict=True, gt=0, validation_alias="id")
+    rating: Literal["s", "q", "e"]
+    size: int = Field(
+        strict=True, ge=0, validation_alias=AliasPath("files", "meta", "size")
+    )
+    md5: str = Field(
+        strict=True,
+        pattern=r"^[a-fA-F0-9]{32}$",
+        validation_alias=AliasPath("files", "meta", "md5"),
+    )
+    extension: str = Field(
+        strict=True,
+        pattern=r"^[a-zA-Z0-9]+$",
+        validation_alias=AliasPath("files", "meta", "ext"),
+    )
+    original_url: str | None = Field(
+        strict=True, validation_alias=AliasPath("files", "original", "url")
+    )
+
+    @field_validator("original_url")
+    @classmethod
+    def _validate_original_url(cls, url: str | None) -> str | None:
+        if url is not None and not is_media_url(url):
+            msg = "Original URL must be an absolute HTTPS URL without credentials"
+            raise ValueError(msg)
+        return url
+
+
+_POST_LIST = TypeAdapter[list[_PostPayload]](list[_PostPayload])
+_CATEGORY_ID = TypeAdapter[int](int)
+
+
+def parse_posts(data: object) -> list[MediaContent]:
+    """Validate the response and retain posts with a downloadable original."""
+    posts: list[MediaContent] = []
+    for item in _POST_LIST.validate_python(data, strict=True):
+        if item.original_url is None:
+            continue
+        posts.append(
+            MediaContent(
+                content_id=item.content_id,
+                file=MediaFile(
+                    size=item.size,
+                    hash=item.md5,
+                    url=item.original_url,
+                    extension=item.extension,
+                ),
+                rating=item.rating,
+            )
+        )
+    return posts
 
 
 class Tag(BaseModel):
     """Tag model returned by media API."""
 
     tag_id: int = Field(..., strict=True, gt=0, repr=False, validation_alias="id")
-    name: str
+    name: str = Field(strict=True)
     post_count: int = Field(..., strict=True, ge=0, repr=False)
     category: Category = Field(..., repr=False)
 
-
-class TagResponse(list[Tag]):
-    """Container for API tag responses, handling multiple formats."""
-
+    @field_validator("category", mode="before")
     @classmethod
-    def model_validate(
-        cls,
-        data: object,
-    ) -> Self:
-        """Handle both successful list responses and empty-object responses."""
-        parsed = TypeAdapter[list[Tag] | dict[str, list[Tag]]](
-            list[Tag] | dict[str, list[Tag]]
-        ).validate_python(data)
-        return cls(parsed.get("tags", []) if isinstance(parsed, dict) else parsed)
-
-    @override
-    def __str__(self) -> str:
-        """Return newline-separated tag names."""
-        return "\n".join([tag.name for tag in self])
+    def _validate_category_id(cls, value: object) -> int:
+        return _CATEGORY_ID.validate_python(value, strict=True)

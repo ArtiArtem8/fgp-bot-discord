@@ -4,29 +4,46 @@ This module provides the MediaAPIClient class, which allows to get media and tag
 from the API while respecting rate limits and handling authentication.
 """
 
+from __future__ import annotations
+
 import asyncio
 import base64
 import logging
 import os
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import Self
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING, Self
 
 import aiohttp
 from aiolimiter import AsyncLimiter
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from core.exceptions import APIError, EnvVarError
-from core.models import ContentResponse, TagResponse
-from core.models.enums import Category, DateRange, FileType, Rating, SortOrder
+from core.models import Tag
+from core.models.media_content import is_media_url, parse_posts
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from core.models import MediaContent
+    from core.models.enums import Category, DateRange, FileType, Rating, SortOrder
 
 logger = logging.getLogger(__name__)
 
 type ResponseData = JsonValue | bytes
-type ResponseResult = tuple[int, ResponseData]
-type QueueRequest = tuple[str, Mapping[str, str | int], asyncio.Future[ResponseResult]]
+
+_JSON = TypeAdapter[JsonValue](JsonValue)
+_TAGS = TypeAdapter[list[Tag]](list[Tag])
+
+
+@dataclass(frozen=True, slots=True)
+class _QueueRequest:
+    """Request details and the future receiving the result."""
+
+    url: str
+    params: Mapping[str, str | int]
+    future: asyncio.Future[ResponseData]
+    authenticated: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,7 +194,7 @@ class MediaAPIClient:
                     content_params=ContentParams(tags=["animal"], rating=Rating.SAFE),
                     limit=5,
                 )
-                for item in results.posts:
+                for item in results:
                     print(f"Found media ID: {item.content_id}")
             finally:
                 await client.close()
@@ -189,7 +206,7 @@ class MediaAPIClient:
         :param APIConfig config: Configuration object with API credentials and settings
         """
         self.config: APIConfig = config
-        self.queue: asyncio.Queue[QueueRequest] = asyncio.Queue(
+        self.queue: asyncio.Queue[_QueueRequest] = asyncio.Queue(
             maxsize=config.max_requests
         )
         self.limiter: AsyncLimiter = AsyncLimiter(1, 3)
@@ -204,19 +221,11 @@ class MediaAPIClient:
         ]
         logger.debug("API client initialized")
 
-    def _create_headers(self) -> dict[str, str]:
-        """Create headers for API requests, including authentication.
-
-        :return: Headers with User-Agent and Authorization.
-        :raises ValueError: If username or API key is missing
-        """
-        auth: str = base64.b64encode(
-            f"{self.config.username}:{self.config.api_key}".encode(),
-        ).decode()
-        return {
-            "User-Agent": self.config.user_agent,
-            "Authorization": f"Basic {auth}",
-        }
+    def _auth_headers(self) -> dict[str, str]:
+        """Create the Basic authorization header for API requests."""
+        credentials = f"{self.config.username}:{self.config.api_key}".encode()
+        encoded = base64.b64encode(credentials).decode()
+        return {"Authorization": f"Basic {encoded}"}
 
     async def _worker(self) -> None:
         """Process requests from the queue indefinitely.
@@ -225,7 +234,7 @@ class MediaAPIClient:
         rate limits and concurrency constraints.
         """
         while True:
-            request: QueueRequest | None = None
+            request: _QueueRequest | None = None
             try:
                 request = await self.queue.get()
                 await self._execute_request(request)
@@ -239,59 +248,37 @@ class MediaAPIClient:
                 if request is not None:
                     self.queue.task_done()
 
-    async def _execute_request(self, request: QueueRequest) -> None:
+    async def _execute_request(self, request: _QueueRequest) -> None:
         """Process a queued request while respecting worker and rate limits."""
-        url, params, future = request
         async with self.limiter:
-            if future.done():
+            if request.future.done():
                 return
-            await self._process_request(url, params, future)
+            await self._process_request(request)
 
-    def _handle_worker_cancellation(self, request: QueueRequest | None) -> None:
+    def _handle_worker_cancellation(self, request: _QueueRequest | None) -> None:
         """Clean up a request when the worker is cancelled."""
         if request is None:
             return
-        url, _, future = request
-        logger.debug("Worker cancelled while processing %s.", url)
-        if not future.done():
-            _ = future.cancel()
+        logger.debug("Media API worker cancelled during a request.")
+        if not request.future.done():
+            _ = request.future.cancel()
 
     def _handle_worker_error(
         self,
-        request: QueueRequest | None,
+        request: _QueueRequest | None,
         error: Exception,
     ) -> None:
         """Log worker errors and propagate them to the waiting future."""
-        url = request[0] if request else None
-        logger.error("Worker error on %s.", url, exc_info=error)
-        if request is None:
-            return
-        future = request[2]
-        if not future.done():
-            future.set_exception(error)
+        logger.error("Media API worker request failed (%s).", type(error).__name__)
+        if request is not None and not request.future.done():
+            request.future.set_exception(error)
 
-    async def _process_request(
-        self,
-        url: str,
-        params: Mapping[str, str | int],
-        future: asyncio.Future[ResponseResult],
-    ) -> None:
-        """Process a single API request and set the result on the future.
-
-        :param str url: The API endpoint URL
-        :param params: Query parameters for the request.
-        :param asyncio.Future future: Future to set the result or exception
-        """
-        logger.debug("Processing request: %s", url)
-        # Media URLs can point to a separate CDN; never forward API credentials there.
-        headers = (
-            self._create_headers()
-            if urlsplit(url).netloc == urlsplit(self.config.base_url).netloc
-            and urlsplit(url).scheme == "https"
-            else {}
-        )
+    async def _process_request(self, request: _QueueRequest) -> None:
+        """Read a bounded response and settle its caller's future."""
+        future = request.future
+        headers = self._auth_headers() if request.authenticated else {}
         async with self.session.get(
-            url=url, params=params, headers=headers
+            url=request.url, params=request.params, headers=headers
         ) as response:
             if response.status in (
                 HTTPStatus.TOO_MANY_REQUESTS,
@@ -301,6 +288,9 @@ class MediaAPIClient:
                     future.set_exception(APIError("API rate limit exceeded"))
                 return
             response.raise_for_status()
+            if not HTTPStatus.OK <= response.status < HTTPStatus.MULTIPLE_CHOICES:
+                msg = f"Unexpected media API status: HTTP {response.status}"
+                raise APIError(msg)
 
             content_type: str = response.headers.get("Content-Type", "")
             body = bytearray()
@@ -309,45 +299,48 @@ class MediaAPIClient:
                     msg = "API response exceeds the configured size limit"
                     raise APIError(msg)
                 body.extend(chunk)
-            data: ResponseData = (
-                TypeAdapter[JsonValue](JsonValue).validate_json(body)
-                if "application/json" in content_type
-                else bytes(body)
-            )
+            try:
+                data = (
+                    _JSON.validate_json(body)
+                    if "application/json" in content_type
+                    else bytes(body)
+                )
+            except ValidationError:
+                msg = "Invalid media API JSON response"
+                raise APIError(msg) from None
             if not future.done():
-                future.set_result((response.status, data))
+                future.set_result(data)
 
     async def get_content(
         self,
         limit: int = 10,
         content_params: ContentParams | None = None,
         page: str | None = None,
-    ) -> ContentResponse:
+    ) -> list[MediaContent]:
         """Fetch content from the API with the specified parameters.
 
         :param int limit: Maximum number of posts to retrieve (default: 10, max: 320)
         :param ContentParams | None content_params: Content parameters (default: None)
         :param str | None page: Page number or cursor for pagination (default: None)
-        :return ContentResponse: Model containing the API response
-        :raises APIError: If the API response is not a dictionary
-        :raises ClientConnectorError: If cannot connect to the API
-        :raises Exception: (also) If the API request fails or returns an error
+        :return: Validated posts with downloadable originals.
+        :raises APIError: If the response is invalid or the API limits the request.
+        :raises aiohttp.ClientError: If the HTTP request fails.
+        :raises TimeoutError: If the request deadline expires.
         """
         if content_params is None:
-            content_params = ContentParams()  # defaults are none
+            content_params = ContentParams()
         params: dict[str, int | str] = {
             "limit": min(limit, 320),
             "tags": content_params.build_tags(),
         }
         if page is not None:
             params["page"] = page
-        logger.debug("Fetching posts with params: %s", params)
         data = await self._enqueue_request("posts.json", params)
-        if not isinstance(data, dict):
-            msg = "API response is not a dictionary"
-            raise APIError(msg)
-        logger.debug("Fetched posts: %s", data)
-        return ContentResponse.model_validate(data)
+        try:
+            return parse_posts(data)
+        except ValidationError:
+            msg = "Invalid media posts response"
+            raise APIError(msg) from None
 
     async def get_tags(
         self,
@@ -356,7 +349,7 @@ class MediaAPIClient:
         order: str = "count",
         limit: int = 75,
         page: int | str | None = None,
-    ) -> TagResponse:
+    ) -> list[Tag]:
         """Fetch tags from the API with the specified parameters.
 
         :param str | None search: Search term for tag names (default: None)
@@ -364,14 +357,14 @@ class MediaAPIClient:
         :param str order: Order of the tags (default: "count")
         :param int limit: Maximum number of tags to retrieve (default: 75, max: 320)
         :param int | str | None page: Page number for pagination (default: None)
-        :return TagResponse: TagResponse containing the API response
-        :raises Exception: If the API request fails or returns an error
-        :raises APIError: If the API response is not a dictionary
+        :return: Validated tags matching the query.
+        :raises APIError: If the response is invalid or the API limits the request.
+        :raises aiohttp.ClientError: If the HTTP request fails.
+        :raises TimeoutError: If the request deadline expires.
         """
-        params: dict[str, bool | int | str] = {
+        params: dict[str, int | str] = {
             "search[order]": order,
             "search[hide_empty]": "true",
-            # "search[status]": "active",
             "limit": min(limit, 320),
         }
         if search is not None:
@@ -381,86 +374,54 @@ class MediaAPIClient:
         if page is not None:
             params["page"] = page
         data = await self._enqueue_request("tags.json", params)
-        if not isinstance(data, (dict, list)):
-            msg = "API response is not a dictionary"
-            raise APIError(msg)
-        logger.debug("Fetched tags: %s", data)
-        return TagResponse.model_validate(data)
+        try:
+            return _TAGS.validate_python(data)
+        except ValidationError:
+            msg = "Invalid media tags response"
+            raise APIError(msg) from None
 
     async def download_file(self, url: str) -> bytes:
-        """Download a file from the API and return the binary data.
+        """Download the binary data of a media original.
 
         :param str url: URL of the file to download
         :return bytes: Binary data of the downloaded file
-        :raises Exception: If the API request fails or returns an error
-        :raises APIError: If the response is not bytes
+        :raises APIError: If the URL or response is invalid.
+        :raises aiohttp.ClientError: If the HTTP request fails.
+        :raises TimeoutError: If the request deadline expires.
         """
-        parsed = urlsplit(url)
-        if (
-            parsed.scheme != "https"
-            or not parsed.hostname
-            or parsed.username is not None
-        ):
+        if not is_media_url(url):
             msg = "Media URL must be an absolute HTTPS URL without credentials"
             raise APIError(msg)
-        response = await self._enqueue_url_request(url)
+        response = await self._submit(url, {}, authenticated=False)
         if not isinstance(response, bytes):
-            msg = "Invalid response"
+            msg = "Invalid response for media download"
             raise APIError(msg)
         return response
 
     async def _enqueue_request(
         self,
-        endpoint: str | None,
+        endpoint: str,
         params: Mapping[str, str | int],
     ) -> ResponseData:
-        """Enqueue a request and await the response.
-
-        :param str endpoint: API endpoint (e.g., "posts.json")
-        :param params: Query parameters for the request.
-        :return ResponseData: Processed API response
-        :raises APIError: If the API status code indicates an error
-        :raises ClientConnectorError: If cannot connect to the API
-        """
+        """Queue an authenticated request to an API endpoint."""
         url = f"{self.config.base_url}/{endpoint}"
-        return await self._submit(url, params)
+        return await self._submit(url, params, authenticated=True)
 
-    async def _enqueue_url_request(self, url: str) -> ResponseData:
-        return await self._submit(url, {})
-
-    async def _submit(self, url: str, params: Mapping[str, str | int]) -> ResponseData:
+    async def _submit(
+        self, url: str, params: Mapping[str, str | int], *, authenticated: bool
+    ) -> ResponseData:
         """Bound queued work and apply a deadline covering queueing and network I/O."""
         if self._closed:
             msg = "API client is closed"
             raise APIError(msg)
-        future = asyncio.Future[ResponseResult]()
+        future = asyncio.Future[ResponseData]()
         try:
-            self.queue.put_nowait((url, params, future))
+            self.queue.put_nowait(_QueueRequest(url, params, future, authenticated))
         except asyncio.QueueFull as error:
             msg = "API request queue is full"
             raise APIError(msg) from error
         async with asyncio.timeout(self.config.request_timeout):
-            status, data = await future
-        return self._process_response(data, status)
-
-    def _process_response(self, data: ResponseData, status: int) -> ResponseData:
-        """Process the API response and handle errors.
-
-        :param ResponseData data: Response data from the API
-        :param int status: HTTP status code
-        :return ResponseData: Parsed response data
-        :raises APIError: If the status code indicates an error
-
-        """
-        if HTTPStatus(status).is_success:
-            return data
-        reason = (
-            data.get("reason", "Unknown error")
-            if isinstance(data, dict)
-            else "Unknown error"
-        )
-        msg = f"API Error {HTTPStatus(status)}: {reason}"
-        raise APIError(msg)
+            return await future
 
     async def close(self) -> None:
         """Stop accepting requests and finish cleanup even if a caller is cancelled."""
@@ -476,7 +437,7 @@ class MediaAPIClient:
         try:
             _ = await asyncio.gather(*self.workers, return_exceptions=True)
             while not self.queue.empty():
-                _, _, future = self.queue.get_nowait()
+                future = self.queue.get_nowait().future
                 if not future.done():
                     _ = future.cancel()
                 self.queue.task_done()

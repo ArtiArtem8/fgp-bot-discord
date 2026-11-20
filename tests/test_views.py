@@ -15,7 +15,7 @@ from cogs.views.local_views import (
 )
 from core.api_client import MediaAPIClient
 from core.exceptions import APIError
-from core.models import FileRecord, TagResponse
+from core.models import FileRecord, Tag
 from core.models.enums import Category
 from main import FGPBot
 from tests.doubles import InteractionHarness, double
@@ -100,9 +100,9 @@ async def test_file_pagination_wraps_and_stops(
 
 async def test_tag_view_filters_and_navigation() -> None:
     """General category zero is displayed, and query changes reset pagination."""
-    tags = TagResponse.model_validate(
-        [{"id": 1, "name": "cat", "post_count": 10, "category": 0}]
-    )
+    tags = [
+        Tag.model_validate({"id": 1, "name": "cat", "post_count": 10, "category": 0})
+    ]
     get_tags = AsyncMock(return_value=tags)
     api = double(MediaAPIClient, get_tags=get_tags)
     view = TagSearchView(api, category=Category.GENERAL)
@@ -116,6 +116,7 @@ async def test_tag_view_filters_and_navigation() -> None:
     embed = harness.edit_original.call_args.kwargs["embed"]
     assert isinstance(embed, discord.Embed)
     assert "General" in (embed.description or "")
+    assert any(option.value == "2" for option in view.category_select.options)
     await view.next_btn.callback(harness.interaction)
     assert view.page == 2
     await view.prev_btn.callback(harness.interaction)
@@ -129,13 +130,40 @@ async def test_tag_view_filters_and_navigation() -> None:
     view.stop()
 
 
+async def test_tag_navigation_stops_at_last_numbered_page() -> None:
+    """A full final page disables Next and can still navigate backward."""
+    tags = [
+        Tag.model_validate(
+            {"id": i, "name": f"tag_{i}", "post_count": 10, "category": 2}
+        )
+        for i in range(1, 26)
+    ]
+    get_tags = AsyncMock(return_value=tags)
+    view = TagSearchView(double(MediaAPIClient, get_tags=get_tags))
+    harness = InteractionHarness()
+    view.page = 749
+    await view.update_display(harness.interaction)
+    assert not view.next_btn.disabled
+    next_button = view.next_btn
+    await next_button.callback(harness.interaction)
+    assert view.page == 750
+    assert view.next_btn.disabled
+    get_tags.reset_mock()
+    await next_button.callback(InteractionHarness().interaction)
+    get_tags.assert_not_awaited()
+    await view.prev_btn.callback(harness.interaction)
+    assert view.page == 749
+    assert not view.next_btn.disabled
+    view.stop()
+
+
 @pytest.mark.parametrize("fail", [True, False])
 async def test_tag_view_empty_and_failed_response(*, fail: bool) -> None:
     """Empty searches disable Next; API failure sends a private error."""
     api = double(
         MediaAPIClient,
         get_tags=AsyncMock(
-            return_value=TagResponse(),
+            return_value=[],
             side_effect=APIError("api failed") if fail else None,
         ),
     )
@@ -159,16 +187,18 @@ async def test_slow_tag_result_cannot_replace_new_search() -> None:
 
     async def get_tags(
         *, search: str, category: Category | None, limit: int, page: int
-    ) -> TagResponse:
+    ) -> list[Tag]:
         assert category is None
         assert limit == 25
         assert page == 1
         if search == "old":
             old_started.set()
             _ = await release_old.wait()
-        return TagResponse.model_validate(
-            [{"id": 1, "name": search, "post_count": 10, "category": 0}]
-        )
+        return [
+            Tag.model_validate(
+                {"id": 1, "name": search, "post_count": 10, "category": 0}
+            )
+        ]
 
     view = TagSearchView(double(MediaAPIClient, get_tags=get_tags))
     old, new = InteractionHarness(), InteractionHarness()

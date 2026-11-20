@@ -1,6 +1,7 @@
 """API queue, validation and lifecycle tests without network access."""
 
 import asyncio
+import json
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -8,23 +9,30 @@ from dataclasses import dataclass, field
 import aiohttp
 import pytest
 from aiolimiter import AsyncLimiter
-from pydantic import ValidationError
 
 from core.api_client import APIConfig, ContentParams, MediaAPIClient
 from core.exceptions import APIError, EnvVarError
-from core.models import TagResponse
 from core.models.enums import Category, DateRange, FileType, Rating, SortOrder
 from tests.doubles import double
+
+
+@dataclass(frozen=True, slots=True)
+class Request:
+    """A request observed at the HTTP boundary."""
+
+    url: str
+    params: Mapping[str, str | int]
+    headers: Mapping[str, str]
 
 
 @dataclass(slots=True)
 class Transport:
     """HTTP boundary recording credentials and streaming controlled bytes."""
 
-    body: bytes = b'{"posts": []}'
+    body: bytes = b"[]"
     content_type: str = "application/json"
     status: int = 200
-    headers: list[dict[str, str]] = field(default_factory=list)
+    requests: list[Request] = field(default_factory=list)
     entered: asyncio.Event = field(default_factory=asyncio.Event)
     release: asyncio.Event = field(default_factory=asyncio.Event)
     wait_for_release: bool = False
@@ -41,7 +49,7 @@ class Transport:
         """Record headers and optionally block to exercise cancellation."""
         assert url.startswith("https://")
         assert all(isinstance(key, str) for key in params)
-        self.headers.append(headers)
+        self.requests.append(Request(url, dict(params), dict(headers)))
         self.entered.set()
         if self.wait_for_release:
             _ = await self.release.wait()
@@ -76,15 +84,69 @@ async def test_content_tags_and_download(
 ) -> None:
     """API JSON is validated and CDN downloads do not receive API credentials."""
     api, transport = client
-    assert (await api.get_content(page="b10")).posts == []
-    assert "Authorization" in transport.headers[-1]
-    transport.body = b'[{"id":1,"name":"cat","post_count":2,"category":0}]'
-    tags = await api.get_tags(search="cat", category=Category.GENERAL, page=2)
-    assert str(tags) == "cat"
+    assert await api.get_content(page="b10") == []
+    posts_request = transport.requests[-1]
+    assert posts_request.url == "https://api.example.invalid/posts.json"
+    assert posts_request.params == {"limit": 10, "tags": "", "page": "b10"}
+    assert "Authorization" in posts_request.headers
+    transport.body = b'[{"id":1,"name":"artist_credit","post_count":2,"category":2}]'
+    tags = await api.get_tags(search="credit", category=Category.CONTRIBUTOR, page=2)
+    assert [(tag.name, tag.category) for tag in tags] == [
+        ("artist_credit", Category.CONTRIBUTOR),
+    ]
+    tags_request = transport.requests[-1]
+    assert tags_request.url == "https://api.example.invalid/tags.json"
+    assert tags_request.params == {
+        "search[order]": "count",
+        "search[hide_empty]": "true",
+        "search[name_matches]": "credit",
+        "search[category]": 2,
+        "limit": 75,
+        "page": 2,
+    }
+    assert "Authorization" in tags_request.headers
     transport.body = b"image"
     transport.content_type = "image/png"
     assert await api.download_file("https://cdn.example.invalid/image.png") == b"image"
-    assert "Authorization" not in transport.headers[-1]
+    assert "Authorization" not in transport.requests[-1].headers
+    assert await api.download_file("https://api.example.invalid/image.png") == b"image"
+    assert "Authorization" not in transport.requests[-1].headers
+
+
+async def test_posts_keep_downloadable_originals(
+    *, client: tuple[MediaAPIClient, Transport]
+) -> None:
+    """A hidden original cannot prevent delivery of a visible candidate."""
+    api, transport = client
+    visible = {
+        "id": 10,
+        "rating": "s",
+        "files": {
+            "meta": {"size": 128, "md5": "a" * 32, "ext": "png"},
+            "original": {"url": "https://cdn.example.invalid/image.png"},
+        },
+        "tags": ["landscape"],
+    }
+    hidden = {
+        "id": 11,
+        "rating": "s",
+        "files": {
+            "meta": {"size": 256, "md5": "b" * 32, "ext": "png"},
+            "original": {"url": None},
+        },
+    }
+    transport.body = json.dumps([hidden, visible]).encode()
+    (post,) = await api.get_content(content_params=ContentParams(rating=Rating.SAFE))
+    assert post.content_id == 10
+    assert post.file.url == "https://cdn.example.invalid/image.png"
+    assert (post.file.hash, post.file.extension, post.file.size) == (
+        "a" * 32,
+        "png",
+        128,
+    )
+    assert transport.requests[-1].params["tags"] == "rating:s"
+    transport.body = json.dumps([hidden]).encode()
+    assert await api.get_content() == []
 
 
 @pytest.mark.parametrize(
@@ -105,27 +167,30 @@ async def test_media_url_policy(
     api, transport = client
     with pytest.raises(APIError, match="absolute HTTPS"):
         _ = await api.download_file(url)
-    assert transport.headers == []
+    assert transport.requests == []
 
 
-@pytest.mark.parametrize("status", [429, 503])
-async def test_rate_limit_errors_settle_waiters(
-    *, client: tuple[MediaAPIClient, Transport], status: int
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [(429, "rate limit"), (503, "rate limit"), (304, "HTTP 304")],
+)
+async def test_http_rejection_settles_waiter(
+    *, client: tuple[MediaAPIClient, Transport], status: int, message: str
 ) -> None:
-    """Transient API rejection propagates as a domain error without retry loops."""
+    """A response without a successful status cannot become a search result."""
     api, transport = client
     transport.status = status
-    with pytest.raises(APIError, match="rate limit"):
+    with pytest.raises(APIError, match=message):
         _ = await api.get_content()
 
 
 @pytest.mark.parametrize(
-    ("body", "method", "error"),
+    ("body", "method"),
     [
-        (b"[]", "get_content", APIError),
-        (b"1", "get_tags", APIError),
-        (b"{}", "get_content", ValidationError),
-        (b"bad json", "get_content", ValidationError),
+        (b'{"posts": []}', "get_content"),
+        (b'{"tags": []}', "get_tags"),
+        (b"{}", "get_tags"),
+        (b"bad json", "get_content"),
     ],
 )
 async def test_invalid_responses(
@@ -133,13 +198,12 @@ async def test_invalid_responses(
     client: tuple[MediaAPIClient, Transport],
     body: bytes,
     method: str,
-    error: type[Exception],
 ) -> None:
     """Malformed responses never become domain objects by annotation alone."""
     api, transport = client
     transport.body = body
     request = api.get_tags if method == "get_tags" else api.get_content
-    with pytest.raises(error):
+    with pytest.raises(APIError, match="Invalid media"):
         _ = await request()
 
 
@@ -159,7 +223,7 @@ async def test_response_limit(*, monkeypatch: pytest.MonkeyPatch) -> None:
             "n", "k", "tests", "https://api.example.invalid", max_response_bytes=2
         )
     )
-    transport = Transport()
+    transport = Transport(body=b"[ ]")
     monkeypatch.setattr(api.session, "get", transport.get)
     try:
         with pytest.raises(APIError, match="size limit"):
@@ -198,7 +262,7 @@ async def test_deadline_and_late_response(
     transport.release.set()
     async with asyncio.timeout(2):
         await api.queue.join()
-    assert (await api.get_content()).posts == []
+    assert await api.get_content() == []
 
 
 @pytest.mark.parametrize("tags", [["cat"], ("cat",)])
@@ -245,12 +309,3 @@ def test_configuration_from_environment(*, monkeypatch: pytest.MonkeyPatch) -> N
     assert config.request_timeout == 4
     with pytest.raises(ValueError, match="https"):
         _ = APIConfig("n", "k", "tests", "http://example.invalid")
-
-
-def test_tag_response_formats() -> None:
-    """The two supported API envelopes produce identical tag models."""
-    row = {"id": 1, "name": "cat", "post_count": 2, "category": 0}
-    assert TagResponse.model_validate([row]) == TagResponse.model_validate(
-        {"tags": [row]}
-    )
-    assert not TagResponse.model_validate({})

@@ -2,11 +2,10 @@
 
 from .enums import Category, DateRange, FileType, Rating, SortOrder
 from .file_record import FileConversion, FileRecord, GuildUsage
-from .media_content import ContentResponse, MediaContent, MediaFile, Tag, TagResponse
+from .media_content import MediaContent, MediaFile, Tag
 
 __all__ = [
     "Category",
-    "ContentResponse",
     "DateRange",
     "FileConversion",
     "FileRecord",
@@ -17,5 +16,4 @@ __all__ = [
     "Rating",
     "SortOrder",
     "Tag",
-    "TagResponse",
 ]

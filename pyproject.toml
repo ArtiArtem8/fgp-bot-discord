@@ -165,7 +165,7 @@ ignore_names = [
     "MPIXELS", "MPIXELS_ASC", "FILESIZE", "FILESIZE_ASC", "LANDSCAPE", "PORTRAIT",
     "DURATION", "DURATION_ASC", "DAY", "MONTH", "YEAR", "DECADE",
     # Pydantic fields retain the API and legacy persistence schema.
-    "send_count", "last_sent", "content_id", "sample_url", "preview_url", "tag_id",
+    "send_count", "last_sent", "content_id", "tag_id",
     # Pydantic reads this class attribute to enforce runtime validation policy.
     "model_config",
 ]

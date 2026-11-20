@@ -9,7 +9,8 @@ import pytest
 from pydantic import ValidationError
 
 from core.db import Database
-from core.models import FileConversion, FileRecord, GuildUsage, MediaContent
+from core.models import FileConversion, FileRecord, GuildUsage
+from core.models.media_content import parse_posts
 from core.repositories import FileRepository
 
 MIGRATIONS = Path(__file__).parents[1] / "core" / "db" / "migrations"
@@ -71,17 +72,17 @@ def test_conversion_is_complete_and_immutable(*, field: str, value: object) -> N
 def test_remote_size_is_not_coerced(*, size: object) -> None:
     """The external API parser cannot silently accept invalid scalar types."""
     with pytest.raises(ValidationError):
-        _ = MediaContent.model_validate(
-            {
-                "id": 1,
-                "rating": "s",
-                "file": {
-                    "md5": "a" * 32,
-                    "size": size,
-                    "ext": "png",
-                    "url": "https://example.invalid/a.png",
-                },
-            }
+        _ = parse_posts(
+            [
+                {
+                    "id": 1,
+                    "rating": "s",
+                    "files": {
+                        "meta": {"md5": "a" * 32, "size": size, "ext": "png"},
+                        "original": {"url": "https://example.invalid/a.png"},
+                    },
+                }
+            ]
         )
 
 

@@ -8,6 +8,7 @@ class Category(IntEnum):
 
     :param GENERAL: General content (0)
     :param ARTIST: Artist content (1)
+    :param CONTRIBUTOR: Contributor credit (2)
     :param COPYRIGHT: Copyright content (3)
     :param CHARACTER: Character content (4)
     :param SPECIES: Species content (5)
@@ -18,6 +19,7 @@ class Category(IntEnum):
 
     GENERAL = 0
     ARTIST = 1
+    CONTRIBUTOR = 2
     COPYRIGHT = 3
     CHARACTER = 4
     SPECIES = 5

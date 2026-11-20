@@ -324,12 +324,12 @@ class ApiCog(commands.Cog):
                 date_range=date_range,
                 max_filesize_mb=max_filesize_mb,
             )
-            res = await self.bot.api_client.get_content(content_params=params)
-            if len(res.posts) == 0:
+            posts = await self.bot.api_client.get_content(content_params=params)
+            if not posts:
                 emoji = self._get_random_emoji(interaction.guild)
                 _ = await self._send_text_with_fallback(
                     interaction,
-                    content=f"No posts found {emoji}",
+                    content=f"No downloadable posts found {emoji}",
                     ephemeral=True,
                 )
                 return
@@ -338,7 +338,7 @@ class ApiCog(commands.Cog):
             _ = await self._send_text_with_fallback(
                 interaction, content="Search completed.", ephemeral=True
             )
-            await self._deliver_random_post(interaction, res.posts)
+            await self._deliver_random_post(interaction, posts)
 
         # The command boundary reports unexpected failures and always releases the user.
         except Exception as e:  # noqa: BLE001  # pylint: disable=broad-exception-caught
@@ -357,9 +357,7 @@ class ApiCog(commands.Cog):
             unseen = [
                 post
                 for post in posts
-                if not self._recent_media.contains(
-                    channel_id, post.file.hash or post.file.url
-                )
+                if not self._recent_media.contains(channel_id, post.file.hash)
             ]
             if not unseen:
                 text = "All returned files were already sent here. Try different tags."
@@ -369,16 +367,16 @@ class ApiCog(commands.Cog):
                 )
                 return
             post = secrets.choice(unseen)
-            media_hash = post.file.hash or post.file.url
-            data = await self.bot.api_client.download_file(post.file.url)
-            filename = f"{post.file.hash}.{post.file.extension}"
+            media = post.file
+            data = await self.bot.api_client.download_file(media.url)
+            filename = f"{media.hash}.{media.extension}"
             result = await self._compressor.compress_if_needed(data, filename)
             with contextlib.closing(
                 discord.File(io.BytesIO(result.data), filename=result.filename)
             ) as attachment:
                 sent = await self._send_file_with_fallback(interaction, file=attachment)
             if sent:
-                self._recent_media.remember(channel_id, media_hash)
+                self._recent_media.remember(channel_id, media.hash)
             else:
                 _ = await self._send_text_with_fallback(
                     interaction, content="Could not send the file. Please try again."

@@ -2,7 +2,8 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING, cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import AsyncMock
 
 import aiohttp
@@ -13,13 +14,15 @@ from cogs.api_cog import ApiCog
 from core.api_client import MediaAPIClient
 from core.api_compressor import ApiCompressor, CompressionResult
 from core.exceptions import APIError, FileTooLargeError
-from core.models import ContentResponse
+from core.models import MediaContent, MediaFile
 from core.services.recent_media import RecentMedia
 from main import FGPBot
 from tests.doubles import InteractionHarness, double
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+
+_IMAGE_MD5: Final = "a" * 32
 
 
 async def invoke_posts(cog: ApiCog, interaction: discord.Interaction) -> None:
@@ -37,7 +40,7 @@ async def api_cog_fixture(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[ApiC
     client = double(
         MediaAPIClient,
         close=AsyncMock(),
-        get_content=AsyncMock(return_value=ContentResponse(posts=[])),
+        get_content=AsyncMock(return_value=[]),
         download_file=AsyncMock(return_value=b"downloaded"),
     )
 
@@ -74,7 +77,7 @@ async def test_no_results_remain_ephemeral(*, api_cog: ApiCog) -> None:
 async def test_deferred_visibility_contract(
     *,
     api_cog: ApiCog,
-    single_post: ContentResponse,
+    single_post: list[MediaContent],
     monkeypatch: pytest.MonkeyPatch,
     has_posts: bool,
 ) -> None:
@@ -104,7 +107,7 @@ async def test_deferred_visibility_contract(
     monkeypatch.setattr(
         api_cog.bot.api_client,
         "get_content",
-        AsyncMock(return_value=single_post if has_posts else ContentResponse(posts=[])),
+        AsyncMock(return_value=single_post if has_posts else []),
     )
     await invoke_posts(api_cog, harness.interaction)
     assert responses == (
@@ -152,10 +155,10 @@ async def test_duplicate_request_and_cancellation(
     """Concurrent duplicates are rejected and cancellation permits another request."""
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def get_content(**_kwargs: object) -> ContentResponse:
+    async def get_content(**_kwargs: object) -> list[MediaContent]:
         entered.set()
         _ = await release.wait()
-        return ContentResponse(posts=[])
+        return []
 
     monkeypatch.setattr(api_cog.bot.api_client, "get_content", get_content)
     first, second, third = (
@@ -181,27 +184,14 @@ async def test_duplicate_request_and_cancellation(
 
 
 async def test_file_retry_has_readable_bytes(
-    *, api_cog: ApiCog, monkeypatch: pytest.MonkeyPatch
+    *,
+    api_cog: ApiCog,
+    single_post: list[MediaContent],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failed webhook upload must not consume the retry attachment."""
-    response = ContentResponse.model_validate(
-        {
-            "posts": [
-                {
-                    "id": 1,
-                    "file": {
-                        "size": 3,
-                        "md5": "abc",
-                        "url": "https://example.invalid/file.png",
-                        "ext": "png",
-                    },
-                    "rating": "s",
-                }
-            ]
-        }
-    )
     monkeypatch.setattr(
-        api_cog.bot.api_client, "get_content", AsyncMock(return_value=response)
+        api_cog.bot.api_client, "get_content", AsyncMock(return_value=single_post)
     )
     monkeypatch.setattr(
         ApiCompressor,
@@ -249,31 +239,22 @@ async def test_context_rejected_before_network(
 
 
 @pytest.fixture(name="single_post")
-def single_post_fixture() -> ContentResponse:
+def single_post_fixture() -> list[MediaContent]:
     """Represent a narrow API search that always returns one image."""
-    return ContentResponse.model_validate(
-        {
-            "posts": [
-                {
-                    "id": 1,
-                    "file": {
-                        "size": 3,
-                        "md5": "abc",
-                        "url": "https://example.invalid/a.png",
-                        "ext": "png",
-                    },
-                    "rating": "s",
-                }
-            ]
-        }
-    )
+    return [
+        MediaContent(
+            content_id=1,
+            file=MediaFile(3, _IMAGE_MD5, "https://example.invalid/a.png", "png"),
+            rating="s",
+        )
+    ]
 
 
 @pytest.mark.parametrize("same_channel", [True, False])
 async def test_media_duplicates_are_scoped_to_chat(
     *,
     api_cog: ApiCog,
-    single_post: ContentResponse,
+    single_post: list[MediaContent],
     monkeypatch: pytest.MonkeyPatch,
     same_channel: bool,
 ) -> None:
@@ -306,7 +287,7 @@ async def test_media_duplicates_are_scoped_to_chat(
 async def test_concurrent_users_cannot_send_same_api_image(
     *,
     api_cog: ApiCog,
-    single_post: ContentResponse,
+    single_post: list[MediaContent],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A second user waits for the first upload before checking channel history."""
@@ -324,7 +305,7 @@ async def test_concurrent_users_cannot_send_same_api_image(
     async def upload(*, file: discord.File | None = None, **_kwargs: object) -> None:
         if file is None:
             return
-        assert file.filename == "abc.png"
+        assert file.filename == f"{_IMAGE_MD5}.png"
         uploading.set()
         _ = await release.wait()
 
@@ -348,7 +329,7 @@ async def test_concurrent_users_cannot_send_same_api_image(
 async def test_failed_media_send_can_be_retried(
     *,
     api_cog: ApiCog,
-    single_post: ContentResponse,
+    single_post: list[MediaContent],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Only a confirmed upload enters duplicate history."""
@@ -379,21 +360,15 @@ def test_recent_media_history_is_bounded() -> None:
 
 
 async def test_random_search_exhausts_all_unseen_candidates_before_reporting_repeat(
-    *, api_cog: ApiCog, single_post: ContentResponse, monkeypatch: pytest.MonkeyPatch
+    *, api_cog: ApiCog, single_post: list[MediaContent], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A mixed result list supplies every unseen image before reporting exhaustion."""
-    first_post = single_post.posts[0]
-    second_post = first_post.model_copy(
-        update={
-            "content_id": 2,
-            "file": first_post.file.model_copy(update={"hash": "def"}),
-        }
+    first_post = single_post[0]
+    second_post = replace(
+        first_post, content_id=2, file=replace(first_post.file, hash="b" * 32)
     )
-    third_post = first_post.model_copy(
-        update={
-            "content_id": 3,
-            "file": first_post.file.model_copy(update={"hash": "ghi"}),
-        }
+    third_post = replace(
+        first_post, content_id=3, file=replace(first_post.file, hash="c" * 32)
     )
     get_content = AsyncMock(return_value=single_post)
     monkeypatch.setattr(api_cog.bot.api_client, "get_content", get_content)
@@ -401,9 +376,7 @@ async def test_random_search_exhausts_all_unseen_candidates_before_reporting_rep
     monkeypatch.setattr(api_cog.bot.api_client, "download_file", download)
     initial = InteractionHarness()
     await invoke_posts(api_cog, initial.interaction)
-    get_content.return_value = ContentResponse(
-        posts=[first_post, second_post, third_post]
-    )
+    get_content.return_value = [first_post, second_post, third_post]
     filenames: set[str] = set()
     for _ in range(2):
         harness = InteractionHarness()
@@ -412,7 +385,7 @@ async def test_random_search_exhausts_all_unseen_candidates_before_reporting_rep
         file = harness.followup.call_args.kwargs["file"]
         assert isinstance(file, discord.File)
         filenames.add(file.filename)
-    assert filenames == {"def.png", "ghi.png"}
+    assert filenames == {f"{'b' * 32}.png", f"{'c' * 32}.png"}
     download.reset_mock()
     exhausted = InteractionHarness()
     await invoke_posts(api_cog, exhausted.interaction)

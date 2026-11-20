@@ -18,10 +18,11 @@ from core.models.enums import Category
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
-    from core.models import Tag, TagResponse
+    from core.models import Tag
 
 logger = logging.getLogger(__name__)
 MAX_EMBED_SIZE = 6000
+_MAX_TAG_PAGE = 750
 
 
 class ActionButton(discord.ui.Button["TagSearchView"]):
@@ -74,7 +75,7 @@ class TagAPIClientProtocol(Protocol):
         order: str = "count",
         limit: int = 75,
         page: int | str | None = None,
-    ) -> TagResponse:
+    ) -> list[Tag]:
         """Fetch tags with optional filters and pagination."""
         ...
 
@@ -165,6 +166,7 @@ class TagSearchView(discord.ui.View):
         _ = self.add_item(self.prev_btn)
 
         self.next_btn: ActionButton = ActionButton("Next", self._on_next_click)
+        self.next_btn.disabled = self.page >= _MAX_TAG_PAGE
         _ = self.add_item(self.next_btn)
 
     async def _on_category_select(self, interaction: Interaction) -> None:
@@ -184,6 +186,9 @@ class TagSearchView(discord.ui.View):
         await self.update_display(interaction)
 
     async def _on_next_click(self, interaction: Interaction) -> None:
+        if self.page >= _MAX_TAG_PAGE:
+            _ = await interaction.response.defer()
+            return
         self.page += 1
         await self.update_display(interaction)
 
@@ -247,7 +252,7 @@ class TagSearchView(discord.ui.View):
         )
         return embed
 
-    def _populate_embed(self, embed: discord.Embed, results: TagResponse) -> None:
+    def _populate_embed(self, embed: discord.Embed, results: Sequence[Tag]) -> None:
         """Populate embed fields and button states from API results."""
         if not results:
             _ = embed.add_field(
@@ -267,16 +272,7 @@ class TagSearchView(discord.ui.View):
 
     def _format_tag_field(self, tag: Tag) -> tuple[str, str]:
         """Create embed-safe field text for a tag row."""
-        category_name = self._resolve_category_name(tag.category)
+        category_name = tag.category.name.title()
         name_text = escape_markdown(tag.name, as_needed=True)[:256]
         value_text = f"__{category_name}__×{tag.post_count:,}"[:1024]
         return name_text, value_text
-
-    def _resolve_category_name(self, category_value: object) -> str:
-        """Resolve category value to display string."""
-        if not isinstance(category_value, int | str):
-            return "Unknown"
-        try:
-            return Category(int(category_value)).name.title()
-        except (TypeError, ValueError):
-            return "Unknown"
