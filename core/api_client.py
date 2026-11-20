@@ -70,18 +70,18 @@ class ContentParams:
 
         :return str: formatted tags string
         """
-        tags = list(self.tags) if self.tags else []
+        tags = list(self.tags) if self.tags is not None else []
 
         # Add new filters
-        if self.rating:
+        if self.rating is not None:
             tags.append(f"rating:{self.rating.lower()}")
-        if self.file_type:
+        if self.file_type is not None:
             tags.append(f"type:{self.file_type.lower()}")
-        if self.sort_order:
+        if self.sort_order is not None:
             tags.append(f"order:{self.sort_order.lower()}")
-        if self.date_range:
+        if self.date_range is not None:
             tags.append(f"date:{self.date_range.lower()}")
-        if self.max_filesize_mb:
+        if self.max_filesize_mb is not None and self.max_filesize_mb != 0:
             tags.append(f"filesize:<={self.max_filesize_mb}MB")
 
         return " ".join(tags).strip()

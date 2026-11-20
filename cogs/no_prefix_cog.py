@@ -69,7 +69,7 @@ class PrefixBlockerCog(commands.Cog):
                 suggestion = best_match[0]
 
         response = "Префиксы убраны; воспользуйтесь слэш-командами."
-        if suggestion:
+        if suggestion is not None and suggestion != "":
             response += f" (возможно вы имели в виду `/{suggestion}`)"
 
         try:

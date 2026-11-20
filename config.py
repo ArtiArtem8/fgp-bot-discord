@@ -1,8 +1,11 @@
 """Static application paths and explicit runtime configuration loading."""
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
+
+from pydantic import TypeAdapter
 
 DISCORD_BOT_PREFIX = "!fgp"
 ROOT_DIR = Path(__file__).parent
@@ -27,6 +30,7 @@ class Settings:
     log_filename: str = "fgp_bot.log"
     log_level: str = "INFO"
     local_extensions: tuple[str, ...] = ()
+    windows_drives: tuple[tuple[str, Path], ...] = ()
 
 
 def load_settings() -> Settings:
@@ -53,6 +57,7 @@ def load_settings() -> Settings:
         os.getenv("LOG_FILENAME", "fgp_bot.log"),
         level,
         local_extensions,
+        parse_windows_drives(os.getenv("FGP_WINDOWS_DRIVES", "{}")),
     )
 
 
@@ -117,3 +122,20 @@ def logging_config(settings: Settings) -> dict[str, object]:
             },
         },
     }
+
+
+def parse_windows_drives(value: str) -> tuple[tuple[str, Path], ...]:
+    """Validate optional Windows drive to Linux mount mappings at startup."""
+    data = TypeAdapter(dict[str, str]).validate_json(value, strict=True)
+    result: list[tuple[str, Path]] = []
+    for drive, root in data.items():
+        mount = Path(root)
+        if (
+            re.fullmatch(r"[A-Za-z]:", drive) is None
+            or not mount.is_absolute()
+            or ".." in mount.parts
+        ):
+            msg = "Invalid Windows drive mapping"
+            raise ValueError(msg)
+        result.append((drive.upper(), mount))
+    return tuple(result)

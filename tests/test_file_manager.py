@@ -157,7 +157,10 @@ async def test_conversion_lifecycle(
     )
     await manager.db.insert_file_record(record)
 
-    async def compress(path: Path, _target: int) -> Path:
+    async def compress(
+        path: Path, _target: int, *, output_dir: Path | None = None
+    ) -> Path:
+        assert output_dir is None
         output = path.with_stem(path.stem + "_compressed")
         _ = output.write_bytes(b"small")
         return output

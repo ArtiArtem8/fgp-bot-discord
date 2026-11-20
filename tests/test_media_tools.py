@@ -1,6 +1,7 @@
 """Media conversion contracts with real images and controlled subprocess I/O."""
 
 import asyncio
+import os
 import sys
 import threading
 from pathlib import Path
@@ -98,7 +99,9 @@ async def test_video_passes_and_codec_compatibility(
 
     monkeypatch.setattr(media, "run_media_command", run)
     output = await media.compress_video(
-        tmp_path / "video.mp4", 100_000, container, video, audio
+        tmp_path / "video.mp4",
+        100_000,
+        encoding=media.VideoEncoding(container, video, audio),
     )
     assert output.read_bytes() == b"encoded"
     assert len(calls) == 2
@@ -158,7 +161,10 @@ async def test_cancelled_output_reservation_is_cleaned(
     entered, release = asyncio.Event(), threading.Event()
     loop = asyncio.get_running_loop()
 
-    def delayed_reservation(source: Path, suffix: str) -> Path:
+    def delayed_reservation(
+        source: Path, suffix: str, output_dir: Path | None = None
+    ) -> Path:
+        assert output_dir is None
         output = source.with_name(f"{source.stem}_reserved{suffix}")
         with output.open("xb"):
             pass
@@ -190,9 +196,13 @@ async def test_media_command_success_and_failure() -> None:
 
 async def test_media_command_timeout_reaps_child() -> None:
     """Timeout exercises process termination and pipe draining."""
+    # The Windows venv launcher spawns a second process that inherits the pipes.
+    executable = (
+        str(Path(sys.base_prefix) / "python.exe") if os.name == "nt" else sys.executable
+    )
     with pytest.raises(TimeoutError):
         _ = await media.run_media_command(
-            [sys.executable, "-c", "import time; time.sleep(10)"], 0.02
+            [executable, "-c", "import time; time.sleep(10)"], 0.1
         )
 
 

@@ -17,6 +17,7 @@ from config import (
     DATABASE_FILE,
     DISCORD_BOT_PREFIX,
     ROOT_DIR,
+    TEMP_DIR,
     Settings,
     load_settings,
     logging_config,
@@ -31,6 +32,7 @@ from core import (
     MediaAPIClient,
 )
 from core.discord_interaction_utils import report_command_error
+from core.repositories.media_paths import MediaPaths
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
@@ -54,8 +56,14 @@ DEFAULT_EXTENSIONS = (
 class FGPBot(commands.Bot):
     """Core bot instance for handling Discord interactions and commands."""
 
-    def __init__(self, *, local_extensions: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        *,
+        local_extensions: tuple[str, ...] = (),
+        media_paths: MediaPaths | None = None,
+    ) -> None:
         """Initialize the bot instance with configured settings and file manager."""
+        self._media_paths: MediaPaths = media_paths or MediaPaths()
         self._db: Database | None = None
         self._file_repo: FileRepository | None = None
         self._file_manager: FileManager | None = None
@@ -130,8 +138,8 @@ class FGPBot(commands.Bot):
             self._db = Database(DATABASE_FILE)
             await self._db.connect()
 
-            self._file_repo = FileRepository(self.db)
-            self._file_manager = FileManager(self.file_repo)
+            self._file_repo = FileRepository(self.db, paths=self._media_paths)
+            self._file_manager = FileManager(self.file_repo, compression_dir=TEMP_DIR)
 
             for extension in self._extensions_to_load:
                 await self.load_extension(extension)
@@ -181,7 +189,10 @@ async def run_bot(settings: Settings) -> None:
     """Async function to start the bot and manage resources."""
     logger.info("Starting FGPBot")
 
-    bot = FGPBot(local_extensions=settings.local_extensions)
+    bot = FGPBot(
+        local_extensions=settings.local_extensions,
+        media_paths=MediaPaths(settings.windows_drives),
+    )
     bot.owner_id = settings.owner_id
 
     async with bot:

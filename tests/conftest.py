@@ -14,6 +14,7 @@ from typing import Protocol, TypedDict, Unpack, override
 import pytest
 import pytest_asyncio
 from _pytest.config import Config
+from _pytest.fixtures import SubRequest
 from _pytest.terminal import TerminalReporter
 
 from core.db import Database
@@ -237,7 +238,7 @@ def pytest_terminal_summary(
 
 @pytest.fixture(name="async_benchmark")
 def async_benchmark_fixture(
-    request: pytest.FixtureRequest,
+    request: SubRequest,
 ) -> AsyncBenchmarkCallable:
     """Benchmark async callables and collect aggregate timing statistics."""
 
@@ -270,8 +271,7 @@ def async_benchmark_fixture(
             _ = await func(*args, **kwargs)
             times.append(time.perf_counter() - start)
 
-        # pytest 9.1 leaves FixtureRequest.node's return unannotated; narrow at runtime.
-        node = request.node  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        node = request.node
         if not isinstance(node, pytest.Item):
             msg = "Benchmarks require a test item"
             raise TypeError(msg)

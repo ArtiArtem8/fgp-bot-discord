@@ -12,7 +12,7 @@ import aiofiles
 from config import MAX_FILE_SIZE, TEMP_DIR
 from core.exceptions import FileTooLargeError
 from utils.async_file_utils import write_to_file_exclusive
-from utils.compress_utils import compress_image, compress_video
+from utils.compress_utils import VideoEncoding, compress_image, compress_video
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +139,11 @@ class ApiCompressor:
         if suffix in _IMAGE_EXTENSIONS:
             return await compress_image(path, self._config.max_file_size)
         if suffix in _VIDEO_EXTENSIONS:
-            return await compress_video(path, self._config.max_file_size, suffix[1:])
+            return await compress_video(
+                path,
+                self._config.max_file_size,
+                encoding=VideoEncoding(container=suffix[1:]),
+            )
 
         msg = f"Unsupported file type: {suffix}"
         raise ValueError(msg)

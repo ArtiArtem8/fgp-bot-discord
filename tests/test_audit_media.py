@@ -8,14 +8,19 @@ import pytest
 from PIL import Image, ImageOps
 
 from utils import compress_utils, media_limits
-from utils.compress_utils import compress_image, compress_video, run_media_command
+from utils.compress_utils import (
+    VideoEncoding,
+    compress_image,
+    compress_video,
+    run_media_command,
+)
 
 
 @pytest.mark.native_media
 @pytest.mark.parametrize("container", ["mkv", "mp4", "webm"])
 async def test_real_video_containers(*, tmp_path: Path, container: str) -> None:
     """Supported suffixes produce streams that the real ffprobe can read."""
-    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
         pytest.skip("FFmpeg and ffprobe are required for native media tests")
     source = tmp_path / "source.mkv"
     _ = await run_media_command(
@@ -34,7 +39,7 @@ async def test_real_video_containers(*, tmp_path: Path, container: str) -> None:
             str(source),
         ]
     )
-    output = await compress_video(source, 100_000, container)
+    output = await compress_video(source, 100_000, encoding=VideoEncoding(container))
     assert output.suffix == f".{container}"
     assert output.stat().st_size > 0
     result = await run_media_command(
@@ -100,7 +105,10 @@ async def test_encoder_capacity_is_shared(*, monkeypatch: pytest.MonkeyPatch) ->
     entered = asyncio.Event()
     release = asyncio.Event()
 
-    async def encode(source: Path, _target: int) -> Path:
+    async def encode(
+        source: Path, _target: int, *, output_dir: Path | None = None
+    ) -> Path:
+        assert output_dir is None
         nonlocal active, peak
         active += 1
         peak = max(peak, active)

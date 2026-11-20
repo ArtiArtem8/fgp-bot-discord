@@ -77,17 +77,19 @@ class TestLocalDeliveryServiceHelpers:
         )
         assert filename == expected_filename
 
+    @pytest.mark.parametrize("converted_size", [0, 512])
     def test_format_record_display_includes_converted_section(
         self,
         *,
         local_delivery_service: LocalDeliveryService,
         file_record_factory: Callable[..., FileRecord],
+        converted_size: int,
     ) -> None:
         """Formatted output should include converted-file details when present."""
         record = file_record_factory(
             file_hash="orig",
             converted_hash="conv",
-            converted_size=512,
+            converted_size=converted_size,
             converted_path=Path("data/converted/conv.webp"),
             category="meme",
         )

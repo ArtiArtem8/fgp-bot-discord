@@ -21,6 +21,12 @@ trusted local modules can be enabled with comma-separated import names in
 `FGP_LOCAL_EXTENSIONS`. Reshalo and weather are unfinished local drafts, kept out
 of commits and release checks. `AGENTS.md` is excluded through `.git/info/exclude`.
 
+On Linux, set `FGP_WINDOWS_DRIVES='{"E:":"/mnt/e"}'` if the media database
+stores paths from a mounted Windows drive. Each value is the absolute path of
+that drive's root in the current OS. The repository resolves media paths through
+the mapping and stores new paths in Windows form. Leaving the setting unset
+keeps native paths.
+
 ## Commands
 
 | Command | Action |

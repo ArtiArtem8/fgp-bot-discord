@@ -27,7 +27,7 @@ from utils import (
     touch_file_exclusive,
     write_to_file_exclusive,
 )
-from utils.compress_utils import compress_image, compress_video
+from utils.compress_utils import VideoEncoding, compress_image, compress_video
 from utils.task_utils import finish_owned_task
 
 logger = logging.getLogger("FileManager")
@@ -36,12 +36,15 @@ logger = logging.getLogger("FileManager")
 class FileManager:
     """Coordinate scans, uploads, conversions and deletion in one process."""
 
-    def __init__(self, db: FileRepository) -> None:
+    def __init__(
+        self, db: FileRepository, *, compression_dir: Path | None = None
+    ) -> None:
         """Bind media workflows to an initialized repository.
 
         :param db: Repository whose connection lifetime belongs to the caller.
         """
         self.db: FileRepository = db
+        self.compression_dir: Path | None = compression_dir
         self._mutation_lock: asyncio.Lock = asyncio.Lock()
         self._file_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._pending_uploads: set[Path] = set()
@@ -345,13 +348,16 @@ class FileManager:
             suffix = record.file_path.suffix.lower()
             logger.debug("Compressing file: %s", record.file_path)
             if suffix in [".jpg", ".jpeg", ".png", ".gif"]:
-                compressed_path = await compress_image(record.file_path, target_size)
+                compressed_path = await compress_image(
+                    record.file_path, target_size, output_dir=self.compression_dir
+                )
             elif suffix in [".mp4", ".avi", ".mov", ".mkv", ".webm"]:
                 container = record.file_path.suffix[1:]
                 compressed_path = await compress_video(
                     record.file_path,
                     target_size,
-                    container,
+                    encoding=VideoEncoding(container=container),
+                    output_dir=self.compression_dir,
                 )
             else:
                 logger.warning("Unsupported file type: %s", record.file_path)
@@ -676,7 +682,7 @@ class FileManager:
         if record_by_hash:
             if category is None or record_by_hash.category == category:
                 results[record_by_hash.file_hash] = record_by_hash
-            if category and record_by_hash.category != category:
+            if category not in (None, "", record_by_hash.category):
                 logger.warning(
                     "File with hash %s is in category %s, not %s",
                     file_id,

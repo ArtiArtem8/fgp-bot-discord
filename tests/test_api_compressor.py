@@ -10,6 +10,7 @@ import pytest
 import core.api_compressor as api_compressor_module
 from core.api_compressor import ApiCompressor, CompressorConfig
 from core.exceptions import FileTooLargeError
+from utils.compress_utils import VideoEncoding
 
 
 class TestApiCompressorPublicBehavior:
@@ -145,10 +146,10 @@ class TestApiCompressorRouting:
     """Verify internal file-type routing for compression."""
 
     @pytest.mark.parametrize(
-        ("filename", "compressor_name", "extra_args"),
+        ("filename", "compressor_name", "expected_container"),
         [
-            pytest.param("image.png", "compress_image", (), id="image"),
-            pytest.param("video.webm", "compress_video", ("webm",), id="video"),
+            pytest.param("image.png", "compress_image", None, id="image"),
+            pytest.param("video.webm", "compress_video", "webm", id="video"),
         ],
     )
     @pytest.mark.asyncio
@@ -159,7 +160,7 @@ class TestApiCompressorRouting:
         tmp_path: Path,
         filename: str,
         compressor_name: str,
-        extra_args: tuple[str, ...],
+        expected_container: str | None,
     ) -> None:
         """Supported files should reach the matching compression utility."""
         compressor = ApiCompressor(
@@ -175,7 +176,11 @@ class TestApiCompressorRouting:
 
         compress.assert_awaited_once()
         assert compress.call_args is not None
-        assert compress.call_args.args[1:] == (1024, *extra_args)
+        assert compress.call_args.args[1:] == (1024,)
+        if expected_container is not None:
+            assert compress.call_args.kwargs == {
+                "encoding": VideoEncoding(container=expected_container)
+            }
         assert result.filename == compressed_path.name
 
     @pytest.mark.asyncio

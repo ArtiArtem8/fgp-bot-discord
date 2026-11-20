@@ -25,7 +25,7 @@ def executable(name: str) -> str:
     candidate = Path(sysconfig.get_path("scripts")) / f"{name}{suffix}"
     if candidate.is_file():
         return str(candidate)
-    if name == "uv" and (launcher := shutil.which(name)):
+    if name == "uv" and (launcher := shutil.which(name)) is not None:
         return launcher
     msg = f"Missing {name}; run uv sync --locked first"
     raise FileNotFoundError(msg)

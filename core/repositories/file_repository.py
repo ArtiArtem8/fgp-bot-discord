@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import aiosqlite
 from pydantic import TypeAdapter
 
 from core.models import FileRecord
+from core.repositories.media_paths import MediaPaths
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from pathlib import Path
 
     from core.db import Database
 
@@ -21,17 +22,19 @@ logger = logging.getLogger("FileRepository")
 _TEXT_ADAPTER = TypeAdapter(str)
 _COUNT_ADAPTER = TypeAdapter(int)
 _DATE_ADAPTER = TypeAdapter(datetime)
+_FILE_RECORDS_ADAPTER = TypeAdapter[list[FileRecord]](list[FileRecord])
 
 
 class FileRepository:
     """Repository for file tracking and guild usage counters."""
 
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, *, paths: MediaPaths | None = None) -> None:
         """Bind repository to initialized database infrastructure.
 
         :param Database database: Shared database manager.
         """
         self.database: Database = database
+        self.paths: MediaPaths = paths or MediaPaths()
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -110,17 +113,17 @@ class FileRepository:
         async with self.database.transaction_write("insert_file_records") as conn:
             _ = await conn.executemany(sql, data_to_insert)
 
-    @staticmethod
     def _serialize_insert_record(
+        self,
         file_record: FileRecord,
     ) -> dict[str, str | int | None]:
         """Serialize insert payload while keeping legacy guild_usage untouched."""
         return {
             "file_hash": file_record.file_hash,
-            "file_path": str(file_record.file_path),
+            "file_path": self.paths.encode(file_record.file_path),
             "file_size": file_record.file_size,
             "converted_path": (
-                str(file_record.converted_path)
+                self.paths.encode(file_record.converted_path)
                 if file_record.converted_path is not None
                 else None
             ),
@@ -130,12 +133,15 @@ class FileRepository:
             "created_at": file_record.created_at.isoformat(),
         }
 
-    @staticmethod
-    def _row_to_file_record(row: aiosqlite.Row) -> FileRecord:
+    def _row_to_file_record(self, row: aiosqlite.Row) -> FileRecord:
+        """Validate a single record read from storage."""
+        return FileRecord.model_validate(self._record_fields(row))
+
+    def _record_fields(self, row: aiosqlite.Row) -> dict[str, object]:
         """Parse SQLite's text representations before strict domain validation."""
         row_dict: dict[str, object] = dict(row)
         _ = row_dict.pop("guild_usage", None)  # Legacy snapshot is not live usage.
-        row_dict["file_path"] = Path(
+        row_dict["file_path"] = self.paths.decode(
             _TEXT_ADAPTER.validate_python(row_dict["file_path"], strict=True)
         )
         row_dict["created_at"] = _DATE_ADAPTER.validate_python(
@@ -146,11 +152,13 @@ class FileRepository:
         size = row_dict.pop("converted_size")
         if path is not None or digest is not None or size is not None:
             row_dict["conversion"] = {
-                "file_path": Path(_TEXT_ADAPTER.validate_python(path, strict=True)),
+                "file_path": self.paths.decode(
+                    _TEXT_ADAPTER.validate_python(path, strict=True)
+                ),
                 "file_hash": digest,
                 "file_size": size,
             }
-        return FileRecord.model_validate(row_dict)
+        return row_dict
 
     async def get_file_record_by_hash(self, file_hash: str) -> FileRecord | None:
         """Get a file record from the database by file hash or its converted version.
@@ -235,7 +243,12 @@ class FileRepository:
         converted_size = ?
         WHERE file_hash = ?
         RETURNING *"""
-        values = (str(converted_path), converted_hash, converted_size, file_hash)
+        values = (
+            self.paths.encode(converted_path),
+            converted_hash,
+            converted_size,
+            file_hash,
+        )
         async with (
             self.database.transaction_write(
                 "update_converted_file",
@@ -282,8 +295,10 @@ class FileRepository:
         values = self._serialize_insert_record(record)
         async with self.database.transaction_write("replace_file_at_path") as conn:
             _ = await conn.execute(
-                "DELETE FROM file_tracking WHERE file_path = ? AND file_hash != ?",
-                (str(record.file_path), record.file_hash),
+                self.paths.query(
+                    "DELETE FROM file_tracking WHERE file_path = ? AND file_hash != ?"
+                ),
+                (self.paths.encode(record.file_path), record.file_hash),
             )
             _ = await conn.execute(
                 """INSERT INTO file_tracking
@@ -297,8 +312,11 @@ class FileRepository:
         """Check ownership before discarding a possibly committed output."""
         async with self.database.read_cursor() as cursor:
             _ = await cursor.execute(
-                "SELECT 1 FROM file_tracking WHERE file_path = ? OR converted_path = ?",
-                (str(path), str(path)),
+                self.paths.query(
+                    """SELECT 1 FROM file_tracking WHERE file_path = ?
+                    OR converted_path = ?"""
+                ),
+                (self.paths.encode(path), self.paths.encode(path)),
             )
             return await cursor.fetchone() is not None
 
@@ -328,9 +346,9 @@ class FileRepository:
         :param Path file_path: The file path of the file record to retrieve.
         :return FileRecord | None: The file record if found, otherwise None.
         """
-        sql = "SELECT * FROM file_tracking WHERE file_path = ?"
+        sql = self.paths.query("SELECT * FROM file_tracking WHERE file_path = ?")
         async with self.database.read_cursor() as cursor:
-            _ = await cursor.execute(sql, (str(file_path),))
+            _ = await cursor.execute(sql, (self.paths.encode(file_path),))
             row = await cursor.fetchone()
             if row is None:
                 return None
@@ -343,13 +361,13 @@ class FileRepository:
         :return bool: True if deleted, False only if the record was already absent.
         :raises aiosqlite.Error: If the deletion transaction fails.
         """
-        sql = "DELETE FROM file_tracking WHERE file_path = ?"
+        sql = self.paths.query("DELETE FROM file_tracking WHERE file_path = ?")
         try:
             async with (
                 self.database.transaction_write(
                     "delete_file_record_by_path",
                 ) as conn,
-                conn.execute(sql, (str(file_path),)) as cursor,
+                conn.execute(sql, (self.paths.encode(file_path),)) as cursor,
             ):
                 return cursor.rowcount > 0
         except aiosqlite.Error:
@@ -390,7 +408,9 @@ class FileRepository:
         async with self.database.read_cursor() as cursor:
             _ = await cursor.execute(sql, (guild_id, category))
             rows = await cursor.fetchall()
-            return [self._row_to_file_record(row) for row in rows]
+        return _FILE_RECORDS_ADAPTER.validate_python(
+            self._record_fields(row) for row in rows
+        )
 
     async def get_files_larger_than(self, size: int) -> list[FileRecord]:
         """Get all file records that are larger than a specific size.
@@ -429,7 +449,8 @@ class FileRepository:
             _ = await cursor.execute(sql, (category,))
             rows = await cursor.fetchall()
             return tuple(
-                Path(_TEXT_ADAPTER.validate_python(row[0], strict=True)) for row in rows
+                self.paths.decode(_TEXT_ADAPTER.validate_python(row[0], strict=True))
+                for row in rows
             )
 
     async def get_file_records_by_filename(self, filename: str) -> list[FileRecord]:

@@ -18,6 +18,7 @@ import main
 from core.api_client import APIConfig, MediaAPIClient
 from core.discord_interaction_utils import report_command_error
 from core.exceptions import BotNotInitializedError
+from core.repositories.media_paths import MediaPaths
 from main import FGPBot
 from tests.doubles import InteractionHarness, double
 
@@ -243,7 +244,8 @@ async def test_run_bot_passes_optional_extensions(
     """The entry point forwards configured local modules to the bot constructor."""
     received: list[tuple[str, ...]] = []
 
-    def build(*, local_extensions: tuple[str, ...]) -> FGPBot:
+    def build(*, local_extensions: tuple[str, ...], media_paths: MediaPaths) -> FGPBot:
+        assert media_paths.drives == ()
         bot = FGPBot(local_extensions=local_extensions)
         received.append(local_extensions)
         return bot

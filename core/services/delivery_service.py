@@ -2,7 +2,7 @@
 
 import asyncio
 import contextlib
-import datetime
+import datetime as dt
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -175,7 +175,7 @@ class LocalDeliveryService:
         """
         return (
             str(interaction.guild_id)
-            if interaction.guild_id
+            if interaction.guild_id is not None
             else f"user_{interaction.user.id}"
         )
 
@@ -201,8 +201,8 @@ class LocalDeliveryService:
         :param Path selected_path: Chosen path for sending.
         :return str: Hash corresponding to selected path.
         """
-        if selected_path != file.file_path and file.converted_hash:
-            return file.converted_hash
+        if selected_path != file.file_path and file.conversion is not None:
+            return file.conversion.file_hash
         return file.file_hash
 
     @staticmethod
@@ -261,7 +261,11 @@ class LocalDeliveryService:
 
         fields: MessageEdit = {}
         if not isinstance(content, Unset):
-            fields["content"] = f"{content} {emoji}" if content else content
+            fields["content"] = (
+                f"{content} {emoji}"
+                if content is not None and content != ""
+                else content
+            )
         if not isinstance(view, Unset):
             fields["view"] = view
         if not isinstance(embed, Unset):
@@ -283,11 +287,12 @@ class LocalDeliveryService:
             f"- Category: {file_record.category}\n"
         )
 
-        if file_record.converted_size:
-            size = self.human_readable_size(file_record.converted_size)
+        conversion = file_record.conversion
+        if conversion is not None:
+            size = self.human_readable_size(conversion.file_size)
             message += (
                 f"- Compressed size: {size}\n"
-                f"- Compressed hash: `{file_record.converted_hash}`\n"
+                f"- Compressed hash: `{conversion.file_hash}`\n"
             )
 
         return message
@@ -311,16 +316,17 @@ class LocalDeliveryService:
         _ = embed.add_field(
             name="Created at", value=format_dt(file_record.created_at, "R")
         )
+        conversion = file_record.conversion
         _ = embed.add_field(
             name="Converted Size",
-            value=self.human_readable_size(file_record.converted_size)
-            if file_record.converted_size
+            value=self.human_readable_size(conversion.file_size)
+            if conversion is not None
             else "Not converted",
         )
         _ = embed.add_field(
             name="Converted Hash",
-            value=f"`{file_record.converted_hash}`"
-            if file_record.converted_size
+            value=f"`{conversion.file_hash}`"
+            if conversion is not None
             else "Not converted",
         )
 
@@ -589,7 +595,7 @@ class LocalDeliveryService:
 
     async def _flush_pending_usage(self, key: tuple[str, str]) -> None:
         """Retain pending accounting until persistence confirms the update."""
-        if file_hash := self._pending_usage.get(key):
+        if (file_hash := self._pending_usage.get(key)) is not None:
             await self.bot.file_manager.increment_send_count(file_hash, key[0])
             del self._pending_usage[key]
 
@@ -618,7 +624,7 @@ class LocalDeliveryService:
                 msg = "Confirmation factories must return a Discord View"
                 raise TypeError(msg)
             expires_at = format_dt(
-                discord.utils.utcnow() + datetime.timedelta(seconds=timeout),
+                discord.utils.utcnow() + dt.timedelta(seconds=timeout),
                 "R",
             )
 

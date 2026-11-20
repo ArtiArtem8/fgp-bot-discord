@@ -186,7 +186,10 @@ async def test_conversion_coordinates_callers_and_deletion(
     assert record is not None
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def encode(path: Path, _target: int) -> Path:
+    async def encode(
+        path: Path, _target: int, *, output_dir: Path | None = None
+    ) -> Path:
+        assert output_dir is None
         entered.set()
         _ = await release.wait()
         output = path.with_name("encoded.png")

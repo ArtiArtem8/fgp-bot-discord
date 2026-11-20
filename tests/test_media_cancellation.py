@@ -42,7 +42,8 @@ async def test_repeated_cancellation_waits_for_image_worker(
         finally:
             finished.set()
 
-    def reserve(path: Path, suffix: str) -> Path:
+    def reserve(path: Path, suffix: str, output_dir: Path | None = None) -> Path:
+        assert output_dir is None
         output = path.with_name(f"{path.stem}_compressed{suffix}")
         write_after_release(output)
         return output

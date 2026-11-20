@@ -91,11 +91,7 @@ def ready_file_path(record: FileRecord, size_limit: int) -> Path | None:
     """
     if 0 <= record.file_size <= size_limit:
         return record.file_path
-    if (
-        record.converted_path is not None
-        and record.converted_hash
-        and record.converted_size is not None
-        and 0 <= record.converted_size <= size_limit
-    ):
-        return record.converted_path
+    conversion = record.conversion
+    if conversion is not None and conversion.file_size <= size_limit:
+        return conversion.file_path
     return None
