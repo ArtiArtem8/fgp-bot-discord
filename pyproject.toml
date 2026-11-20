@@ -51,16 +51,8 @@ dev = [
 required-version = ">=0.11.18"
 
 [tool.ruff]
-exclude = [
-    ".git",
-    ".ruff_cache",
-    ".venv",
-    ".vscode",
-    "site-packages",
-]
+exclude = [".git", ".ruff_cache", ".venv", ".vscode", "site-packages"]
 extend-exclude = [
-    "cogs/reshalo_cog.py",
-    "cogs/reshalo_cog_multimodal.py",
     "core/models/weather.py",
     "core/repositories/weather_repository.py",
 ]
@@ -79,14 +71,8 @@ allowed-confusables = ["×"]
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["E402"]
 "**/{tests,docs,tools}/*" = ["E402"]
-"tests/*.py" = [
-    "PLR2004",
-    "S101",
-    "SLF001",
-    "TC001",
-    "TC002",
-    "TC003",
-]
+"**/prompt.py" = ["RUF001"]
+"tests/*.py" = ["PLR2004", "S101", "SLF001", "TC001", "TC002", "TC003"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -106,8 +92,6 @@ exclude = [
     "htmlcov",
     ".venv",
     "**/__pycache__",
-    "cogs/reshalo_cog.py",
-    "cogs/reshalo_cog_multimodal.py",
     "core/models/weather.py",
     "core/repositories/weather_repository.py",
 ]
@@ -122,23 +106,13 @@ python-version = "3.12"
 
 [tool.ty.src]
 include = ["main.py", "config.py", "core", "cogs", "utils", "tests", "tools"]
-exclude = [
-    "cogs/reshalo_cog.py",
-    "cogs/reshalo_cog_multimodal.py",
-    "core/models/weather.py",
-    "core/repositories/weather_repository.py",
-]
+exclude = ["core/models/weather.py", "core/repositories/weather_repository.py"]
 
 [tool.coverage.run]
 branch = true
 source = ["main", "config", "core", "cogs", "utils"]
 # Unfinished local features are not part of the committed application.
-omit = [
-    "*/reshalo_cog.py",
-    "*/reshalo_cog_multimodal.py",
-    "*/models/weather.py",
-    "*/repositories/weather_repository.py",
-]
+omit = ["*/models/weather.py", "*/repositories/weather_repository.py"]
 
 [tool.coverage.report]
 show_missing = true
@@ -151,6 +125,7 @@ ignore_decorators = [
     "@pytest.fixture",
     "@pytest_asyncio.fixture",
     "@ui.button",
+    "@commands.Cog.listener",
     "@field_validator",
 ]
 ignore_names = [
@@ -166,6 +141,8 @@ ignore_names = [
     "DURATION", "DURATION_ASC", "DAY", "MONTH", "YEAR", "DECADE",
     # Pydantic fields retain the API and legacy persistence schema.
     "send_count", "last_sent", "content_id", "tag_id",
+    # The chat provider reads this key from the serialized image content part.
+    "image_url",
     # Pydantic reads this class attribute to enforce runtime validation policy.
     "model_config",
 ]

@@ -18,14 +18,39 @@ FFmpeg, ffprobe and gifsicle on PATH; preflight checks their versions and codecs
 
 Standard startup loads the four modules in `DEFAULT_EXTENSIONS`. Additional
 trusted local modules can be enabled with comma-separated import names in
-`FGP_LOCAL_EXTENSIONS`. Reshalo and weather are unfinished local drafts, kept out
-of commits and release checks. `AGENTS.md` is excluded through `.git/info/exclude`.
+`FGP_LOCAL_EXTENSIONS`. Weather remains a local draft.
+`AGENTS.md` is excluded through `.git/info/exclude`.
 
 On Linux, set `FGP_WINDOWS_DRIVES='{"E:":"/mnt/e"}'` if the media database
 stores paths from a mounted Windows drive. Each value is the absolute path of
 that drive's root in the current OS. The repository resolves media paths through
 the mapping and stores new paths in Windows form. Leaving the setting unset
 keeps native paths.
+
+### FGP AI
+
+Enable the optional extension with `FGP_LOCAL_EXTENSIONS=cogs.fgp_ai` (add it to
+the comma-separated list if needed). The bot needs Discord's Message Content
+intent.
+
+- `RESHALO_LLM_PROVIDER=deepseek` uses `DEEPSEEK_API_KEY` and optionally
+  `DEEPSEEK_MODEL` (default `deepseek-flash`). `RESHALO_LLM_PROVIDER=kobold`
+  connects to KoboldCpp at `http://127.0.0.1:5001`.
+- Edit `data/fgp_ai_prompt.txt` as UTF-8 text up to 16 KiB. Set
+  `FGP_AI_PROMPT_FILE` to use a different path, resolved relative to the project
+  root when relative. The next model request reads the file, so no restart is
+  needed for content changes. Empty, invalid or unreadable files keep the last
+  valid prompt. At startup the built-in prompt is the fallback. Restart to use
+  it again after removing an override.
+- `ФГП вопрос` asks the model, `ФГП настройки` opens personal context controls,
+  and `ФГП без контекста: вопрос` skips the dialogue and Discord history for one
+  request. When vision is enabled, the current and replied-to images can still
+  be included. `ФГП память`, `ФГП забудь 2, 5` and `ФГП забудь контекст` manage
+  the existing channel dialogue.
+- The extension reuses `data/reshalo_memory.json`. Set
+  `RESHALO_SAVE_MEMORY_BY_DEFAULT=true` to save new exchanges on disk. Existing
+  `RESHALO_*_CONTEXT` and `RESHALO_VISION_ENABLED` settings still apply. Guild-wide
+  context is off by default. Enabled sources are sent to the chosen provider.
 
 ## Commands
 

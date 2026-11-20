@@ -46,9 +46,9 @@ def load_settings() -> Settings:
         raise ValueError(msg)
     local_extensions = tuple(
         dict.fromkeys(
-            name.strip()
-            for name in os.getenv("FGP_LOCAL_EXTENSIONS", "").split(",")
-            if name.strip()
+            name
+            for entry in os.getenv("FGP_LOCAL_EXTENSIONS", "").split(",")
+            if (name := entry.strip())
         )
     )
     return Settings(

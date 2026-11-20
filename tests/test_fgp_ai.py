@@ -1,0 +1,441 @@
+"""Integration tests for FGP AI with controlled Discord and model boundaries."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, Mock
+
+import discord
+import pytest
+from aiohttp import web
+from discord.ext import commands
+from pydantic import JsonValue, TypeAdapter
+
+import cogs.fgp_ai as extension
+from cogs.fgp_ai import provider
+from cogs.fgp_ai.cog import FGPAICog
+from cogs.fgp_ai.context import GuildHistory, recent_context
+from cogs.fgp_ai.memory import DialogueMemory
+from cogs.fgp_ai.prompt import DEFAULT_SYSTEM_PROMPT
+from cogs.fgp_ai.provider import ChatClient, LLMMessage
+from cogs.fgp_ai.settings import AISettings, ContextOptions, Provider
+from cogs.fgp_ai.text import CHUNK_SOFT_LIMIT, split_for_discord
+from cogs.fgp_ai.views import ContextSettingsView, ContextToggleButton
+from cogs.fgp_ai.vision import (
+    MAX_IMAGE_BYTES,
+    build_user_content,
+    collect_image_data_urls,
+)
+from tests.doubles import InteractionHarness, double
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+    from pathlib import Path
+
+
+@asynccontextmanager
+async def _typing() -> AsyncGenerator[None]:
+    yield
+
+
+@dataclass(slots=True)
+class Replies:
+    """Collect the text and view sent across the Discord boundary."""
+
+    texts: list[str] = field(default_factory=list)
+    views: list[discord.ui.View] = field(default_factory=list)
+
+    async def send(
+        self, text: str, *, view: discord.ui.View | None = None, **_kwargs: object
+    ) -> discord.Message:
+        """Record a reply and return a message that can accept an edit."""
+        self.texts.append(text)
+        if view is not None:
+            self.views.append(view)
+        return double(discord.Message, reply=self.send, edit=AsyncMock())
+
+
+def _message(text: str, reply: Replies) -> discord.Message:
+    return double(
+        discord.Message,
+        content=text,
+        author=double(discord.User, id=7, display_name="tester", bot=False),
+        channel=double(discord.DMChannel, id=17, typing=_typing),
+        guild=None,
+        reference=None,
+        attachments=[],
+        reply=reply.send,
+    )
+
+
+@pytest.fixture(name="ai")
+async def ai_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[FGPAICog]:
+    """Load the normal extension entry point with local settings and test storage."""
+    monkeypatch.setattr(extension, "DATA_DIR", tmp_path)
+    monkeypatch.setenv("FGP_AI_PROMPT_FILE", str(tmp_path / "prompt.txt"))
+    monkeypatch.setenv("RESHALO_LLM_PROVIDER", "kobold")
+    monkeypatch.setenv("RESHALO_CONTEXT_BY_DEFAULT", "true")
+    monkeypatch.setenv("RESHALO_DIALOGUE_CONTEXT", "true")
+    monkeypatch.setenv("RESHALO_CHANNEL_CONTEXT", "false")
+    monkeypatch.setenv("RESHALO_GUILD_CONTEXT", "false")
+    monkeypatch.setenv("RESHALO_VISION_ENABLED", "true")
+    monkeypatch.setenv("RESHALO_SAVE_MEMORY_BY_DEFAULT", "true")
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
+    try:
+        await extension.setup(bot)
+        cog = bot.get_cog("FGPAICog")
+        assert isinstance(cog, FGPAICog)
+        yield cog
+    finally:
+        await bot.close()
+
+
+def test_invalid_provider_configuration(*, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unknown provider or missing key fails at startup."""
+    monkeypatch.setenv("RESHALO_LLM_PROVIDER", "unknown")
+    with pytest.raises(ValueError, match="RESHALO_LLM_PROVIDER"):
+        _ = AISettings.from_env()
+    monkeypatch.setenv("RESHALO_LLM_PROVIDER", "deepseek")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="DEEPSEEK_API_KEY"):
+        _ = AISettings.from_env()
+
+
+async def test_next_discord_request_uses_edited_prompt(
+    *, ai: FGPAICog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit takes effect immediately and bad saves keep the previous prompt."""
+    requests: list[list[LLMMessage]] = []
+
+    async def complete(_client: ChatClient, messages: Sequence[LLMMessage]) -> str:
+        requests.append(list(messages))
+        return "answer"
+
+    monkeypatch.setattr(ChatClient, "complete", complete)
+    reply = Replies()
+    prompt = tmp_path / "prompt.txt"
+    await ai.on_message(_message("ФГП первый вопрос", reply))
+    assert requests[-1][0]["content"] == DEFAULT_SYSTEM_PROMPT
+    _ = prompt.write_text("custom prompt", encoding="utf-8-sig")
+    await ai.on_message(_message("ФГП следующий вопрос", reply))
+    assert requests[-1][0] == {"role": "system", "content": "custom prompt"}
+    assert requests[-1][2] == {"role": "assistant", "content": "answer"}
+
+    for invalid in (b" ", b"\xff", b"x" * (16 * 1024 + 1)):
+        _ = prompt.write_bytes(invalid)
+        await ai.on_message(_message("ФГП без контекста: проверка", reply))
+        assert requests[-1][0]["content"] == "custom prompt"
+        assert len(requests[-1]) == 2
+
+    _ = prompt.write_text("fixed prompt", encoding="utf-8")
+    await ai.on_message(_message("ФГП без контекста: повтор", reply))
+    assert requests[-1][0]["content"] == "fixed prompt"
+    prompt.unlink()
+    await ai.on_message(_message("ФГП без контекста: ещё вопрос", reply))
+    assert requests[-1][0]["content"] == "fixed prompt"
+
+
+async def test_text_commands_manage_persisted_dialogue(
+    *, ai: FGPAICog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The existing commands read and change the same channel snapshot."""
+    complete = AsyncMock(return_value="answer")
+    monkeypatch.setattr(ChatClient, "complete", complete)
+    reply = Replies()
+    for text in (
+        "hello",
+        "ФГП",
+        "ФГП без контекста",
+        "ФГП используй контекст: вопрос",
+        "ФГП память",
+        "ФГП забудь 2, 2, 9",
+    ):
+        await ai.on_message(_message(text, reply))
+    complete.assert_awaited_once()
+    text = reply.texts[-1]
+    assert "2" in text
+    assert "9" in text
+    memory = DialogueMemory(tmp_path / "reshalo_memory.json")
+    await memory.load()
+    assert memory.turns(17) == ({"role": "user", "content": "tester: вопрос"},)
+    await ai.on_message(_message("ФГП забудь контекст", reply))
+    await memory.load()
+    assert not memory.turns(17)
+
+
+async def test_context_panel_only_changes_its_author_settings(
+    *, ai: FGPAICog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A context toggle affects later requests from its owner in the same chat."""
+    complete = AsyncMock(return_value="answer")
+    monkeypatch.setattr(ChatClient, "complete", complete)
+    reply = Replies()
+    await ai.on_message(_message("ФГП настройки", reply))
+    view = reply.views[-1]
+    assert isinstance(view, ContextSettingsView)
+    owner = InteractionHarness()
+    monkeypatch.setattr(owner.interaction, "user", double(discord.User, id=7))
+    intruder = InteractionHarness()
+    toggles = {
+        item.source: item
+        for item in view.children
+        if isinstance(item, ContextToggleButton)
+    }
+    try:
+        assert toggles["guild"].disabled
+        await toggles["dialogue"].callback(intruder.interaction)
+        intruder.respond.assert_awaited_once()
+        assert view.get_options().dialogue
+        for source in ("dialogue", "channel", "vision"):
+            await toggles[source].callback(owner.interaction)
+        assert view.get_options() == ContextOptions(
+            dialogue=False, channel=True, guild=False, vision=False
+        )
+        await view.on_timeout()
+    finally:
+        view.stop()
+
+
+async def test_corrupt_memory_is_preserved(*, tmp_path: Path) -> None:
+    """A bad snapshot cannot be silently replaced by an empty history."""
+    path = tmp_path / "reshalo_memory.json"
+    _ = path.write_bytes(b'{"17": [')
+    memory = DialogueMemory(path)
+    await memory.load()
+    assert not memory.turns(17)
+    memory.add_exchange(17, "question", "answer")
+    assert not await memory.persist()
+    assert path.read_bytes() == b'{"17": ['
+
+
+async def test_provider_failure_does_not_expose_details_or_save_exchange(
+    *, ai: FGPAICog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed model request reports a retryable error and leaves memory alone."""
+    monkeypatch.setattr(
+        ChatClient,
+        "complete",
+        AsyncMock(side_effect=RuntimeError("private provider details")),
+    )
+    replies = Replies()
+    await ai.on_message(_message("ФГП вопрос", replies))
+    assert len(replies.texts) == 1
+    assert "private provider details" not in replies.texts[0]
+    assert not (tmp_path / "reshalo_memory.json").exists()
+
+
+async def test_vision_includes_current_and_reply_images_only() -> None:
+    """Image count and size checks apply before model upload."""
+    image = double(
+        discord.Attachment,
+        filename="image.png",
+        content_type=None,
+        size=3,
+        read=AsyncMock(return_value=b"png"),
+    )
+    text = double(discord.Attachment, filename="notes.txt", content_type="text/plain")
+    target = double(discord.Message, attachments=[image] * 4)
+    message = double(
+        discord.Message,
+        attachments=[text, image],
+        reference=double(discord.MessageReference, resolved=target),
+    )
+    urls = await collect_image_data_urls(message)
+    assert urls == ["data:image/png;base64,cG5n"] * 4
+    content = build_user_content(
+        author_name="tester", user_text="what do you see?", image_data_urls=urls
+    )
+    assert isinstance(content, list)
+    assert content[0]["type"] == "text"
+    assert content[1:] == [
+        {"type": "image_url", "image_url": {"url": url}} for url in urls
+    ]
+    read = AsyncMock()
+    large = double(
+        discord.Attachment,
+        filename="large.png",
+        content_type="image/png",
+        size=MAX_IMAGE_BYTES + 1,
+        read=read,
+    )
+    with pytest.raises(ValueError, match="8 MiB"):
+        _ = await collect_image_data_urls(
+            double(discord.Message, attachments=[large], reference=None)
+        )
+    read.assert_not_awaited()
+
+
+@pytest.mark.parametrize("backend", ["deepseek", "kobold"])
+async def test_chat_completion_contract(
+    *,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unused_tcp_port: int,
+    backend: Provider,
+) -> None:
+    """The real HTTP boundary sends the right credentials and provider parameters."""
+    captured: list[tuple[str | None, JsonValue]] = []
+    status = 200
+
+    async def reply(request: web.Request) -> web.Response:
+        data = TypeAdapter[JsonValue](JsonValue).validate_json(await request.read())
+        captured.append((request.headers.get("Authorization"), data))
+        return web.json_response(
+            {"choices": [{"message": {"content": "<think>hidden</think>answer"}}]},
+            status=status,
+        )
+
+    app = web.Application()
+    _ = app.router.add_post("/chat", reply)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    monkeypatch.setattr(
+        provider,
+        "DEEPSEEK_URL" if backend == "deepseek" else "KOBOLD_URL",
+        f"http://127.0.0.1:{unused_tcp_port}/chat",
+    )
+    settings = AISettings(
+        provider=backend,
+        model="model-name",
+        api_key="test-key",
+        prompt_file=tmp_path / "prompt.txt",
+        use_context=False,
+        context_options=ContextOptions(),
+        save_memory=False,
+    )
+    client = ChatClient(settings)
+    messages: list[LLMMessage] = [{"role": "user", "content": "hello"}]
+    try:
+        await web.TCPSite(runner, "127.0.0.1", unused_tcp_port).start()
+        assert await client.complete(messages) == "answer"
+        assert len(captured) == 1
+        authorization, payload = captured[0]
+        assert isinstance(payload, dict)
+        assert payload["messages"] == messages
+        if backend == "deepseek":
+            assert authorization == "Bearer test-key"
+            assert payload["thinking"] == {"type": "disabled"}
+        else:
+            assert authorization is None
+            assert payload["extra_body"] == {
+                "chat_template_kwargs": {"enable_thinking": False}
+            }
+        status = 503
+        with pytest.raises(RuntimeError, match="503"):
+            _ = await client.complete(messages)
+    finally:
+        await client.close()
+        await runner.cleanup()
+
+
+async def test_history_does_not_include_restricted_server_channels(
+    *, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Permissions and age limits are evaluated when assembling the model context."""
+    now = datetime.now(UTC)
+    allowed = discord.Permissions(view_channel=True, read_message_history=True)
+    member = double(discord.Member, display_name="tester")
+    guild = double(discord.Guild, id=10, name="test", me=member)
+    public = double(
+        discord.TextChannel,
+        id=11,
+        name="public",
+        guild=guild,
+        overwrites={},
+        permissions_for=Mock(return_value=allowed),
+        is_nsfw=Mock(return_value=False),
+    )
+    restricted = double(
+        discord.TextChannel,
+        id=12,
+        name="restricted",
+        guild=guild,
+        overwrites={},
+        permissions_for=Mock(return_value=discord.Permissions(view_channel=True)),
+        is_nsfw=Mock(return_value=False),
+    )
+    adult = double(
+        discord.TextChannel,
+        id=13,
+        name="adult",
+        guild=guild,
+        overwrites={},
+        permissions_for=Mock(return_value=allowed),
+        is_nsfw=Mock(return_value=True),
+    )
+    monkeypatch.setattr(
+        guild,
+        "get_channel",
+        Mock(
+            side_effect={
+                channel.id: channel for channel in (public, restricted, adult)
+            }.get
+        ),
+    )
+
+    initial = double(
+        discord.Message,
+        id=1,
+        content="previous observation",
+        guild=guild,
+        author=member,
+        channel=public,
+        created_at=now - timedelta(minutes=1),
+        reference=None,
+    )
+
+    async def recent(**_kwargs: object) -> AsyncIterator[discord.Message]:
+        yield initial
+
+    destination = double(
+        discord.TextChannel,
+        id=14,
+        name="destination",
+        guild=guild,
+        history=recent,
+        typing=_typing,
+        is_nsfw=Mock(return_value=False),
+    )
+    incoming = double(
+        discord.Message,
+        id=4,
+        guild=guild,
+        channel=destination,
+        author=member,
+        created_at=now,
+        reference=None,
+    )
+    history = GuildHistory()
+    history.remember(initial)
+    for channel in (restricted, adult):
+        history.remember(
+            double(
+                discord.Message,
+                id=channel.id,
+                content="sensitive text",
+                guild=guild,
+                author=member,
+                channel=channel,
+                created_at=now - timedelta(minutes=1),
+            )
+        )
+    joined = await recent_context(incoming, ContextOptions(guild=True), history)
+    assert "previous observation" in joined
+    assert "#public" in joined
+    assert "sensitive text" not in joined
+    history.discard((initial.id,))
+    assert not history.for_message(incoming)
+
+
+def test_long_replies_split_at_sentence_boundaries() -> None:
+    """The Discord delivery layer keeps complete sentences when the limit permits."""
+    first = "a" * 1150 + "."
+    second = "b" * 1150
+    chunks = split_for_discord(f"{first} {second}")
+    assert chunks == [first, second]
+    assert all(len(chunk) <= CHUNK_SOFT_LIMIT for chunk in chunks)

@@ -11,8 +11,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DRAFTS = frozenset(
     {
-        "cogs/reshalo_cog.py",
-        "cogs/reshalo_cog_multimodal.py",
         "core/models/weather.py",
         "core/repositories/weather_repository.py",
     }
