@@ -83,10 +83,11 @@ class InteractionHarness:
             guild=None,
             id=876,
             flags=flags,
-            edit=AsyncMock(),
         )
         self.edit_original.return_value = message
-        channel = double(discord.TextChannel, send=self.channel_send, nsfw=True, id=456)
+        channel = double(
+            discord.TextChannel, send=self.channel_send, is_nsfw=lambda: True, id=456
+        )
         response = double(
             discord.InteractionResponse,
             defer=self.defer,
@@ -104,6 +105,11 @@ class InteractionHarness:
             channel=channel,
             guild=None,
             guild_id=456,
+            channel_id=456,
+            is_guild_integration=lambda: True,
+            app_permissions=discord.Permissions.all(),
+            permissions=discord.Permissions.all(),
+            extras={},
             edit_original_response=self.edit_original,
             command=None,
             is_expired=lambda: False,

@@ -85,7 +85,7 @@ async def test_local_delivery_dispatch(
         ("meme", None),
         ("private", None),
         ("private", double(discord.Thread)),
-        ("private", double(discord.TextChannel, nsfw=False)),
+        ("private", double(discord.TextChannel, is_nsfw=lambda: False)),
     ],
 )
 async def test_local_context_guards(
@@ -108,9 +108,6 @@ async def test_add_file_dispatch(
     bot = local_bot()
     cog = LocalCog(bot)
     harness = InteractionHarness()
-    message = double(discord.WebhookMessage)
-    monkeypatch.setattr(message, "edit", AsyncMock(return_value=message))
-    harness.edit_original.return_value = message
     monkeypatch.setattr(
         bot.file_manager, "download_file", AsyncMock(return_value=sample_file_record)
     )
@@ -153,8 +150,6 @@ async def test_add_file_errors(
     bot = local_bot()
     cog = LocalCog(bot)
     harness = InteractionHarness()
-    edit = AsyncMock()
-    harness.edit_original.return_value = double(discord.WebhookMessage, edit=edit)
     monkeypatch.setattr(bot.file_manager, "download_file", AsyncMock(side_effect=error))
     await invoke(
         cog.add_file,
@@ -176,9 +171,6 @@ async def test_cancelled_upload_discards_only_pending_files(
     bot = local_bot()
     cog = LocalCog(bot)
     harness = InteractionHarness()
-    message = double(discord.WebhookMessage)
-    message.edit = AsyncMock(return_value=message)
-    harness.edit_original.return_value = message
     monkeypatch.setattr(
         bot.file_manager, "download_file", AsyncMock(return_value=sample_file_record)
     )
@@ -235,9 +227,6 @@ async def test_remove_file(
     bot = local_bot()
     cog = LocalCog(bot)
     harness = InteractionHarness()
-    harness.edit_original.return_value = double(
-        discord.WebhookMessage, edit=AsyncMock()
-    )
     monkeypatch.setattr(
         bot.file_manager,
         "get_file_record_by_hash",
@@ -272,9 +261,6 @@ async def test_file_info(
     """Information lookup handles absent, single and paginated matches."""
     cog = LocalCog(local_bot())
     harness = InteractionHarness()
-    harness.edit_original.return_value = double(
-        discord.WebhookMessage, edit=AsyncMock(), guild=None
-    )
     monkeypatch.setattr(
         cog.bot.file_manager,
         "find_files",
@@ -282,6 +268,15 @@ async def test_file_info(
     )
     await invoke(cog.info, cog, harness.interaction, identifier="hash")
     harness.defer.assert_awaited_once()
+    assert harness.edit_original.call_args is not None
+    fields = harness.edit_original.call_args.kwargs
+    if count:
+        assert fields["content"] is None
+        embed = fields["embed"]
+        assert isinstance(embed, discord.Embed)
+        assert sum(field.name == " " for field in embed.fields) == 1
+    else:
+        assert "not found" in str(fields["content"])
 
 
 async def test_update_and_owner_check(*, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -437,8 +432,6 @@ async def test_remove_does_not_report_false_success(
     bot = local_bot()
     cog = LocalCog(bot)
     harness = InteractionHarness()
-    edit = AsyncMock()
-    harness.edit_original.return_value = double(discord.WebhookMessage, edit=edit)
     monkeypatch.setattr(
         bot.file_manager,
         "get_file_record_by_hash",
@@ -450,8 +443,40 @@ async def test_remove_does_not_report_false_success(
     )
     monkeypatch.setattr(bot.file_manager, "delete_file_metadata", remove)
     await invoke(cog.remove_file, cog, harness.interaction, file_hash="hash")
-    response = str(edit.call_args)
+    response = str(harness.edit_original.call_args)
     assert (
         "Failed to remove file" if database_error else "already removed"
     ) in response
     assert "Removed file record" not in response
+
+
+@pytest.mark.parametrize("stage", ["lookup", "result"])
+async def test_remove_survives_failed_progress_or_result_edit(
+    *, sample_file_record: FileRecord, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """An optional panel failure never stops removal or turns success into failure."""
+    bot = local_bot()
+    cog = LocalCog(bot)
+    harness = InteractionHarness()
+    monkeypatch.setattr(
+        bot.file_manager,
+        "get_file_record_by_hash",
+        AsyncMock(return_value=sample_file_record),
+    )
+    remove = AsyncMock(return_value=True)
+    monkeypatch.setattr(bot.file_manager, "delete_file_metadata", remove)
+    updates: list[str] = []
+
+    async def edit(**fields: object) -> None:
+        content = str(fields["content"])
+        updates.append(content)
+        prefix = "Looking up" if stage == "lookup" else "Removed file record"
+        if content.startswith(prefix):
+            raise TimeoutError
+
+    harness.edit_original.side_effect = edit
+    await invoke(cog.remove_file, cog, harness.interaction, file_hash="hash")
+    remove.assert_awaited_once_with(sample_file_record)
+    assert updates[-1].startswith("Removed file record")
+    harness.followup.assert_not_awaited()
+    harness.channel_send.assert_not_awaited()

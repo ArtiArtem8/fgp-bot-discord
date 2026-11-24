@@ -87,11 +87,12 @@ async def test_keep_original_survives_expired_final_status(
 ) -> None:
     """Publishing the original survives failure to display the final confirmation."""
     cog = LocalCog(double(FGPBot, file_manager=manager, emojis=[], owner_id=123))
-    harness = InteractionHarness()
+    edit_message = AsyncMock()
+    harness = InteractionHarness(edit_original=edit_message)
     harness.interaction.filesize_limit = 4
     original = b"original attachment"
 
-    async def edit(**kwargs: object) -> discord.InteractionMessage:
+    async def edit(**kwargs: object) -> None:
         view = kwargs.get("view")
         if isinstance(view, DecisionView):
             labels = {
@@ -104,13 +105,11 @@ async def test_keep_original_survives_expired_final_status(
             await view.complete(harness.interaction, MediaChoice.KEEP)
         elif "Original saved" in str(kwargs.get("content", "")):
             response = double(aiohttp.ClientResponse, status=404, reason="Not Found")
-            msg = "Expired interaction"
-            raise discord.NotFound(response, msg)
-        return message
+            raise discord.NotFound(
+                response, {"code": 10062, "message": "Expired interaction"}
+            )
 
-    edit_message = AsyncMock(side_effect=edit)
-    message = double(discord.InteractionMessage, guild=None, edit=edit_message)
-    harness.edit_original.return_value = message
+    edit_message.side_effect = edit
     attachment = double(
         discord.Attachment,
         filename="original.png",
@@ -123,7 +122,7 @@ async def test_keep_original_survives_expired_final_status(
     assert stored is not None
     assert stored.file_path.read_bytes() == original
     assert stored.conversion is None
-    assert edit_message.await_count == 3
+    assert edit_message.await_count == 4
     harness.followup.assert_not_awaited()
     harness.channel_send.assert_not_awaited()
 
@@ -362,11 +361,10 @@ async def test_interrupted_accounting_is_reconciled_before_another_delivery(
     )
     _ = await manager.add_file_to_db(record)
     service = LocalDeliveryService(
-        double(FGPBot, file_manager=manager),
+        lambda: manager,
         logging.getLogger("tests.delivery"),
         lambda _guild: "",
     )
-    message = double(discord.WebhookMessage, guild=None, edit=AsyncMock())
     first, second = InteractionHarness(), InteractionHarness()
     persist = manager.db.increment_send_count
     error = asyncio.CancelledError if cancelled else aiosqlite.OperationalError
@@ -374,12 +372,14 @@ async def test_interrupted_accounting_is_reconciled_before_another_delivery(
         manager.db, "increment_send_count", AsyncMock(side_effect=error("interrupted"))
     )
     with pytest.raises(error, match="interrupted"):
-        await service.send_random_file(first.interaction, message, "guild", "meme")
+        await service.send_random_file(first.interaction, "meme")
     first.channel_send.assert_awaited_once()
     monkeypatch.setattr(manager.db, "increment_send_count", persist)
-    await service.send_random_file(second.interaction, message, "guild", "meme")
+    await service.send_random_file(second.interaction, "meme")
     second.channel_send.assert_not_awaited()
-    assert await manager.db.get_unsent_files("guild", "meme") == []
+    assert (
+        await manager.db.get_unsent_files(str(first.interaction.guild_id), "meme") == []
+    )
 
 
 @pytest.mark.parametrize("stage", ["hash_file", "get_file_size", "failed_hash"])
@@ -616,17 +616,14 @@ async def test_unready_files_report_preparation_failure(
     assert compress.await_count == min(count, 4)
     assert ("More candidates remain" in str(error.value)) is (count > 4)
     service = LocalDeliveryService(
-        double(FGPBot, file_manager=manager),
+        lambda: manager,
         logging.getLogger("tests.delivery"),
         lambda _guild: "",
     )
-    edit = AsyncMock()
     harness = InteractionHarness()
-    await service.send_random_file(
-        harness.interaction, double(discord.WebhookMessage, edit=edit), "guild", "meme"
-    )
+    await service.send_random_file(harness.interaction, "meme")
     harness.channel_send.assert_not_awaited()
-    assert "Unsent files exist" in str(edit.call_args)
+    assert "Unsent files exist" in str(harness.edit_original.call_args)
 
 
 async def test_partial_disk_delete_can_be_completed_on_retry(

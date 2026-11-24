@@ -5,7 +5,6 @@ import hashlib
 from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import discord
 import pytest
@@ -38,10 +37,11 @@ def burst_interaction(
     harness.channel_send.side_effect = upload
     harness.interaction.guild_id = guild_id
     harness.interaction.channel = double(
-        discord.TextChannel, id=channel_id, send=harness.channel_send, nsfw=True
+        discord.TextChannel,
+        id=channel_id,
+        send=harness.channel_send,
+        is_nsfw=lambda: True,
     )
-    message = double(discord.WebhookMessage, guild=None, edit=AsyncMock())
-    harness.edit_original.return_value = message
     return harness
 
 

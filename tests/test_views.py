@@ -91,7 +91,7 @@ async def test_tag_view_filters_and_navigation() -> None:
     ]
     get_tags = AsyncMock(return_value=tags)
     api = double(MediaAPIClient, get_tags=get_tags)
-    view = TagSearchView(api, category=Category.GENERAL)
+    view = TagSearchView(api, owner_id=123, category=Category.GENERAL)
     harness = InteractionHarness()
     await view.update_display(harness.interaction)
     get_tags.assert_awaited_once_with(
@@ -116,6 +116,29 @@ async def test_tag_view_filters_and_navigation() -> None:
     view.stop()
 
 
+async def test_tag_controls_reject_foreign_actor_and_changed_channel(
+    *, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Buttons and the search modal keep lookup access with the eligible owner."""
+    get_tags = AsyncMock()
+    view = TagSearchView(double(MediaAPIClient, get_tags=get_tags), owner_id=700)
+    foreign = InteractionHarness()
+    assert not await view.interaction_check(foreign.interaction)
+    await TagSearchModal(view).on_submit(foreign.interaction)
+    get_tags.assert_not_awaited()
+    owner = InteractionHarness()
+    monkeypatch.setattr(owner.interaction, "user", double(discord.User, id=700))
+    assert await view.interaction_check(owner.interaction)
+    channel = double(discord.TextChannel, is_nsfw=lambda: False)
+    monkeypatch.setattr(owner.interaction, "channel", channel)
+    assert not await view.interaction_check(owner.interaction)
+    owner.respond.assert_awaited_once()
+    assert owner.respond.call_args is not None
+    assert owner.respond.call_args.kwargs["ephemeral"] is True
+    get_tags.assert_not_awaited()
+    view.stop()
+
+
 async def test_tag_navigation_stops_at_last_numbered_page() -> None:
     """A full final page disables Next and can still navigate backward."""
     tags = [
@@ -125,7 +148,7 @@ async def test_tag_navigation_stops_at_last_numbered_page() -> None:
         for i in range(1, 26)
     ]
     get_tags = AsyncMock(return_value=tags)
-    view = TagSearchView(double(MediaAPIClient, get_tags=get_tags))
+    view = TagSearchView(double(MediaAPIClient, get_tags=get_tags), owner_id=123)
     harness = InteractionHarness()
     view.page = 749
     await view.update_display(harness.interaction)
@@ -153,7 +176,7 @@ async def test_tag_view_empty_and_failed_response(*, fail: bool) -> None:
             side_effect=APIError("api failed") if fail else None,
         ),
     )
-    view = TagSearchView(api)
+    view = TagSearchView(api, owner_id=123)
     harness = InteractionHarness()
     harness.done.return_value = True
     await view.update_display(harness.interaction)
@@ -189,7 +212,7 @@ async def test_slow_tag_result_cannot_replace_new_search() -> None:
             )
         ]
 
-    view = TagSearchView(double(MediaAPIClient, get_tags=get_tags))
+    view = TagSearchView(double(MediaAPIClient, get_tags=get_tags), owner_id=123)
     old, new = InteractionHarness(), InteractionHarness()
     async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
         _ = tasks.create_task(view.update_query(old.interaction, "old"))
@@ -208,7 +231,8 @@ async def test_slow_tag_result_cannot_replace_new_search() -> None:
 async def test_tag_view_reports_request_timeout() -> None:
     """An acknowledged search timeout produces a private failure response."""
     view = TagSearchView(
-        double(MediaAPIClient, get_tags=AsyncMock(side_effect=TimeoutError()))
+        double(MediaAPIClient, get_tags=AsyncMock(side_effect=TimeoutError())),
+        owner_id=123,
     )
     harness = InteractionHarness()
     try:

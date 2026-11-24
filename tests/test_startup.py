@@ -12,11 +12,12 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import discord
 import pytest
+from pydantic import JsonValue, TypeAdapter
 
 import config
 import main
 from core.api_client import APIConfig, MediaAPIClient
-from core.discord_interaction_utils import report_command_error
+from core.discord_interaction_utils import defer_private, report_command_error
 from core.exceptions import BotNotInitializedError
 from core.repositories.media_paths import MediaPaths
 from main import FGPBot
@@ -91,6 +92,72 @@ async def test_error_on_public_defer_does_not_edit_or_send_followup(
     harness.edit_original.assert_not_awaited()
     harness.followup.assert_not_awaited()
     harness.channel_send.assert_not_awaited()
+
+
+async def test_acknowledged_private_error_uses_safe_traceback(
+    *, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Report a private failure with safe traceback locations."""
+    harness = InteractionHarness()
+    harness.done.return_value = True
+    fetch = AsyncMock(side_effect=OSError())
+    monkeypatch.setattr(harness.interaction, "original_response", fetch)
+    secrets = ("synthetic-api-key", "synthetic-webhook-token", "synthetic-query")
+
+    def failing_command() -> None:
+        key, token, query = secrets
+        msg = f"Authorization: Basic {key} https://a.invalid/{token} {query}"
+        raise RuntimeError(msg)
+
+    await defer_private(harness.interaction)
+    with pytest.raises(RuntimeError) as failure:
+        failing_command()
+    command = double(discord.app_commands.ContextMenu, name="Post Info")
+    monkeypatch.setattr(harness.interaction, "command", command)
+    await report_command_error(
+        harness.interaction,
+        discord.app_commands.CommandInvokeError(command, failure.value),
+    )
+    fetch.assert_not_awaited()
+    harness.edit_original.assert_awaited_once()
+    harness.followup.assert_not_awaited()
+    harness.channel_send.assert_not_awaited()
+    assert "Post Info execution failed (RuntimeError" in caplog.text
+    assert "in failing_command" in caplog.text
+    assert all(secret not in caplog.text for secret in secrets)
+
+
+async def test_command_sync_serializes_age_restrictions(
+    *, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Capture age restrictions in the SDK's actual registration payload."""
+    bot = FGPBot()
+    sync = AsyncMock(return_value=[])
+    monkeypatch.setattr(bot.http, "bulk_upsert_global_commands", sync)
+
+    def application_id(_bot: FGPBot) -> int:
+        return 123
+
+    monkeypatch.setattr(FGPBot, "application_id", property(application_id))
+    async with bot:
+        await bot.load_extension("cogs.local_cog")
+        await bot.load_extension("cogs.api_cog")
+        assert await bot.tree.sync() == []
+        sync.assert_awaited_once()
+        assert sync.call_args is not None
+        payload = TypeAdapter(list[dict[str, JsonValue]]).validate_python(
+            sync.call_args.kwargs["payload"]
+        )
+        by_name = {str(item["name"]): item for item in payload}
+        assert {name for name, item in by_name.items() if item["nsfw"] is True} == {
+            "e",
+            "f",
+            "t",
+        }
+        for command in ("e", "f", "m"):
+            assert by_name[command]["integration_types"] == [0]
+        for command in ("e", "f", "t"):
+            assert by_name[command]["contexts"] == [0, 1]
 
 
 def test_import_does_not_create_resources() -> None:

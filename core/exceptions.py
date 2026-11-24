@@ -18,6 +18,8 @@ class MediaFailure(StrEnum):
     DELIVERY_FAILED = "delivery_failed"
     DELIVERY_UNKNOWN = "delivery_unknown"
     INTERACTION_EXPIRED = "interaction_expired"
+    STATUS_FORBIDDEN = "status_forbidden"
+    STATUS_UNAVAILABLE = "status_unavailable"
     UNEXPECTED_ERROR = "unexpected_error"
 
 
@@ -44,6 +46,8 @@ MEDIA_FAILURE_TEXT: dict[MediaFailure | PreparationFailure, str] = {
         "Discord did not confirm delivery. Check the channel before retrying."
     ),
     MediaFailure.INTERACTION_EXPIRED: "The private interaction is no longer available.",
+    MediaFailure.STATUS_FORBIDDEN: "Discord denied access to the private response.",
+    MediaFailure.STATUS_UNAVAILABLE: "The private response could not be updated.",
     MediaFailure.UNEXPECTED_ERROR: "The media operation could not be completed.",
 }
 

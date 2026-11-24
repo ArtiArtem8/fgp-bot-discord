@@ -8,7 +8,7 @@ import pytest
 
 from core.models import FileRecord
 from core.services.delivery_service import LocalDeliveryService
-from main import FGPBot
+from core.services.file_manager import FileManager
 from tests.doubles import double
 
 
@@ -20,9 +20,9 @@ def _dummy_emoji_provider(_guild: object | None) -> str:
 @pytest.fixture(name="local_delivery_service")
 def local_delivery_service_fixture() -> LocalDeliveryService:
     """Create a service with minimal test doubles for helper tests."""
-    bot = double(FGPBot)
+    manager = double(FileManager)
     return LocalDeliveryService(
-        bot=bot,
+        get_file_manager=lambda: manager,
         logger=logging.getLogger("tests.local_delivery_service"),
         emoji_provider=_dummy_emoji_provider,
     )

@@ -1,4 +1,4 @@
-"""Interactive view components for API tag-search workflows."""
+"""Discord presentation for media API commands."""
 
 from __future__ import annotations
 
@@ -12,7 +12,8 @@ import discord
 from discord import Interaction
 from discord.utils import escape_markdown
 
-from core.discord_interaction_utils import NO_MENTIONS
+from core.diagnostics import log_operation_error
+from core.discord_interaction_utils import NO_MENTIONS, nsfw_context_error
 from core.exceptions import APIError
 from core.models.enums import Category
 
@@ -101,7 +102,8 @@ class TagSearchModal(discord.ui.Modal, title="Search Tags"):
     # pylint: disable-next=arguments-differ
     async def on_submit(self, interaction: Interaction) -> None:
         """Handle modal submission."""
-        await self.view.update_query(interaction, self.query.value)
+        if await self.view.interaction_check(interaction):
+            await self.view.update_query(interaction, self.query.value)
 
 
 # The view owns query state, concurrent display coordination and UI components.
@@ -114,10 +116,13 @@ class TagSearchView(discord.ui.View):
         api_client: TagAPIClientProtocol,
         query: str = "",
         category: Category | None = None,
+        *,
+        owner_id: int,
     ) -> None:
         """Initialize the view with state and components."""
         super().__init__(timeout=300)
         self.api_client: TagAPIClientProtocol = api_client
+        self.owner_id: int = owner_id
         self.query: str = query
         self.category: Category | None = category
         self.page: int = 1
@@ -125,11 +130,26 @@ class TagSearchView(discord.ui.View):
         self._revision: int = 0
         self._display_lock: asyncio.Lock = asyncio.Lock()
 
-        self._init_category_select()
-        self._update_buttons()
+        self._rebuild_controls()
 
-    def _init_category_select(self) -> None:
-        """Initialize the category select menu."""
+    @override
+    async def interaction_check(self, interaction: Interaction) -> bool:
+        """Keep controls with their initiator in an age-appropriate context."""
+        text = (
+            "This search belongs to another user."
+            if interaction.user.id != self.owner_id
+            else nsfw_context_error(interaction)
+        )
+        if text is None:
+            return True
+        _ = await interaction.response.send_message(
+            text, ephemeral=True, allowed_mentions=NO_MENTIONS
+        )
+        return False
+
+    def _rebuild_controls(self) -> None:
+        """Refresh the category selection and pagination controls."""
+        _ = self.clear_items()
         options = [
             discord.SelectOption(
                 label="All Categories",
@@ -150,12 +170,6 @@ class TagSearchView(discord.ui.View):
         self.category_select: CategorySelect = CategorySelect(
             options, self._on_category_select
         )
-
-    def _update_buttons(self) -> None:
-        """Update the state of pagination and search buttons."""
-        _ = self.clear_items()
-
-        self._init_category_select()
         _ = self.add_item(self.category_select)
 
         self.search_btn: ActionButton = ActionButton("Search", self._on_search_click)
@@ -216,7 +230,7 @@ class TagSearchView(discord.ui.View):
             async with self._display_lock:
                 if revision != self._revision:
                     return
-                self._update_buttons()
+                self._rebuild_controls()
                 embed = self._build_embed()
                 self._populate_embed(embed, results)
                 _ = embed.set_footer(text=f"Page {self.page} | Use * for wildcards")
@@ -230,7 +244,7 @@ class TagSearchView(discord.ui.View):
             ValueError,
             discord.HTTPException,
         ) as error:
-            logger.warning("Tag lookup failed (%s)", type(error).__name__)
+            log_operation_error(logger, "/t lookup or display", error, unexpected=False)
             if revision == self._revision:
                 with contextlib.suppress(discord.HTTPException, OSError):
                     _ = await interaction.edit_original_response(

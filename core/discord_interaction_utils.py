@@ -1,14 +1,11 @@
-"""Shared Discord interaction helper utilities.
-
-This module centralizes small cross-cog helpers for command invocation logging
-and random emoji selection.
-"""
+"""Discord interaction responses, channel policy and attachment delivery."""
 
 import asyncio
 import logging
 import secrets
 from collections.abc import Sequence
 from http import HTTPStatus
+from typing import TypedDict, Unpack
 
 import aiohttp
 import aiosqlite
@@ -16,27 +13,80 @@ import discord
 from discord import Interaction, app_commands
 
 from config import MAX_FILE_SIZE
+from core.diagnostics import log_operation_error
 from core.exceptions import MEDIA_FAILURE_TEXT, MediaError, MediaFailure
 
 error_logger = logging.getLogger(__name__)
 NO_MENTIONS = discord.AllowedMentions.none()
+_PRIVATE_DEFER = "fgp_private_defer"
+_EXPIRED_MARKER = "fgp_expired_token"
+_UNKNOWN_TOKEN_CODES = {10015, 10062, 50027}
+_GUILD_MEDIA_CHANNELS = (
+    discord.TextChannel,
+    discord.VoiceChannel,
+    discord.StageChannel,
+    discord.Thread,
+)
 
 
-async def update_private_status(
-    interaction: Interaction, content: str, *, view: discord.ui.View | None = None
-) -> discord.InteractionMessage:
+class PrivateResponseEdit(TypedDict, total=False):
+    """Fields to replace on an acknowledged private response."""
+
+    content: str | None
+    view: discord.ui.View | None
+    embed: discord.Embed | None
+
+
+async def defer_private(interaction: Interaction) -> None:
+    """Remember the visibility of an acknowledged response for the error handler."""
+    _ = await interaction.response.defer(thinking=True, ephemeral=True)
+    interaction.extras[_PRIVATE_DEFER] = True
+
+
+def _token_expired(interaction: Interaction) -> bool:
+    return interaction.is_expired() or interaction.extras.get(_EXPIRED_MARKER) is True
+
+
+async def edit_private_response(
+    interaction: Interaction, **fields: Unpack[PrivateResponseEdit]
+) -> None:
     """Edit a response already acknowledged privately by the caller."""
-    if interaction.is_expired():
+    if _token_expired(interaction):
         raise MediaError(MediaFailure.INTERACTION_EXPIRED)
     try:
         async with asyncio.timeout(10):
-            return await interaction.edit_original_response(
-                content=content,
-                view=view,
-                allowed_mentions=NO_MENTIONS,
+            _ = await interaction.edit_original_response(
+                allowed_mentions=NO_MENTIONS, **fields
             )
     except (discord.HTTPException, aiohttp.ClientError, OSError) as error:
-        raise MediaError(MediaFailure.INTERACTION_EXPIRED) from error
+        raise MediaError(_private_status_failure(interaction, error)) from error
+
+
+def _private_status_failure(interaction: Interaction, error: Exception) -> MediaFailure:
+    """Record actual token invalidation independently of a failed panel edit."""
+    if isinstance(error, discord.HTTPException) and error.code in _UNKNOWN_TOKEN_CODES:
+        interaction.extras[_EXPIRED_MARKER] = True
+        return MediaFailure.INTERACTION_EXPIRED
+    if isinstance(error, discord.Forbidden):
+        return MediaFailure.STATUS_FORBIDDEN
+    return MediaFailure.STATUS_UNAVAILABLE
+
+
+async def try_private_status(
+    interaction: Interaction, content: str, *, require_active: bool = False
+) -> None:
+    """Make a best-effort edit without treating a status failure as a send failure."""
+    try:
+        await edit_private_response(interaction, content=content, view=None)
+    except MediaError as error:
+        if require_active and error.reason is MediaFailure.INTERACTION_EXPIRED:
+            raise
+        log_operation_error(
+            error_logger,
+            _command_stage(interaction, "private status"),
+            error,
+            unexpected=False,
+        )
 
 
 def delivery_limit(interaction: Interaction) -> int:
@@ -56,10 +106,14 @@ async def send_public_media(
 ) -> discord.Message:
     """Send one attachment, returning Discord's confirmed message receipt."""
     channel = interaction.channel
-    if interaction.is_expired():
+    if _token_expired(interaction):
         raise MediaError(MediaFailure.INTERACTION_EXPIRED)
     if not isinstance(channel, discord.abc.Messageable) or (
         nsfw and nsfw_context_error(interaction) is not None
+    ):
+        raise MediaError(MediaFailure.DELIVERY_FORBIDDEN)
+    if not isinstance(channel, discord.DMChannel) and not _can_send_in_guild(
+        interaction
     ):
         raise MediaError(MediaFailure.DELIVERY_FORBIDDEN)
     try:
@@ -69,6 +123,8 @@ async def send_public_media(
             )
     except (discord.Forbidden, discord.NotFound) as error:
         raise MediaError(MediaFailure.DELIVERY_FORBIDDEN) from error
+    except discord.RateLimited as error:
+        raise MediaError(MediaFailure.DELIVERY_FAILED) from error
     except discord.HTTPException as error:
         reason = (
             MediaFailure.DELIVERY_FAILED
@@ -83,26 +139,54 @@ async def send_public_media(
 def nsfw_context_error(interaction: Interaction) -> str | None:
     """Explain why a channel cannot receive restricted media."""
     channel = interaction.channel
-    if channel is None or isinstance(channel, (discord.GroupChannel, discord.Thread)):
-        return "You are not in channel"
-    if not isinstance(channel, discord.DMChannel) and not channel.nsfw:
-        return "You are not in an NSFW channel."
-    return None
+    if isinstance(channel, discord.DMChannel):
+        # Discord enforces 18+ and DM opt-in for the registered NSFW command.
+        return None
+    if isinstance(channel, _GUILD_MEDIA_CHANNELS):
+        if channel.is_nsfw() is True:
+            return None
+        return "This command requires an age-restricted channel."
+    return "This command needs an age-restricted channel or a DM with the bot."
 
 
-def _command_error_text(error: app_commands.AppCommandError) -> str | None:
-    """Select a safe status for an application command failure."""
-    cause = (
-        error.original if isinstance(error, app_commands.CommandInvokeError) else error
+def _can_send_in_guild(interaction: Interaction) -> bool:
+    """Require a bot installation and the current permissions to post attachments."""
+    channel = interaction.channel
+    if not interaction.is_guild_integration() or not isinstance(
+        channel, _GUILD_MEDIA_CHANNELS
+    ):
+        return False
+    guild = interaction.guild
+    member = guild.me if guild is not None else None
+    if isinstance(channel, discord.Thread) and channel.parent is None:
+        return False
+    permissions = (
+        channel.permissions_for(member)
+        if member is not None
+        else interaction.app_permissions
     )
-    error_logger.error("Application command failed (%s)", type(cause).__name__)
+    send = (
+        permissions.send_messages_in_threads
+        if isinstance(channel, discord.Thread)
+        else permissions.send_messages
+    )
+    return permissions.view_channel and send and permissions.attach_files
+
+
+def _command_stage(interaction: Interaction, stage: str) -> str:
+    command = interaction.command
+    return f"{command.name if command is not None else 'Application command'} {stage}"
+
+
+def _command_error_text(error: BaseException) -> str | None:
+    """Select a safe status for an application command failure."""
     if isinstance(error, app_commands.CheckFailure):
         return "You cannot use this command here."
-    if isinstance(cause, MediaError):
-        if cause.reason is MediaFailure.INTERACTION_EXPIRED:
+    if isinstance(error, MediaError):
+        if error.reason is MediaFailure.INTERACTION_EXPIRED:
             return None
-        return MEDIA_FAILURE_TEXT[cause.reason]
-    if isinstance(cause, aiosqlite.Error):
+        return MEDIA_FAILURE_TEXT[error.reason]
+    if isinstance(error, aiosqlite.Error):
         return MEDIA_FAILURE_TEXT[MediaFailure.DATABASE_ERROR]
     return "The command could not be completed. Please try again later."
 
@@ -111,8 +195,19 @@ async def report_command_error(
     interaction: Interaction, error: app_commands.AppCommandError
 ) -> None:
     """Resolve failed command responses without exposing exception details."""
-    text = _command_error_text(error)
-    if text is None or interaction.is_expired():
+    cause = (
+        error.original if isinstance(error, app_commands.CommandInvokeError) else error
+    )
+    log_operation_error(
+        error_logger,
+        _command_stage(interaction, "execution"),
+        cause,
+        unexpected=not isinstance(
+            cause, (app_commands.AppCommandError, MediaError, aiosqlite.Error)
+        ),
+    )
+    text = _command_error_text(cause)
+    if text is None or _token_expired(interaction):
         return
     try:
         if interaction.response.is_done():
@@ -120,9 +215,12 @@ async def report_command_error(
                 interaction.response.type
                 == discord.InteractionResponseType.deferred_channel_message
             ):
-                original = await interaction.original_response()
-                if original.flags.ephemeral:
-                    _ = await update_private_status(interaction, text)
+                known_private = interaction.extras.get(_PRIVATE_DEFER) is True
+                if (
+                    known_private
+                    or (await interaction.original_response()).flags.ephemeral
+                ):
+                    await edit_private_response(interaction, content=text, view=None)
                 return
             await interaction.followup.send(
                 text, ephemeral=True, allowed_mentions=NO_MENTIONS
@@ -131,9 +229,12 @@ async def report_command_error(
             _ = await interaction.response.send_message(
                 text, ephemeral=True, allowed_mentions=NO_MENTIONS
             )
-    except (discord.HTTPException, aiohttp.ClientError, OSError, MediaError):
-        error_logger.warning(
-            "Could not report the command failure; interaction unavailable"
+    except (discord.HTTPException, aiohttp.ClientError, OSError, MediaError) as failure:
+        log_operation_error(
+            error_logger,
+            _command_stage(interaction, "error response"),
+            failure,
+            unexpected=False,
         )
 
 

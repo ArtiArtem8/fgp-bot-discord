@@ -59,7 +59,7 @@ intent.
 | Command | Action |
 | --- | --- |
 | `/m` | Send a random local meme, or a file selected by identifier. |
-| `/f` | Send local private media in an NSFW channel. |
+| `/f` | Send local age-restricted media from the `private` category. |
 | `/e` | Send random API media matching the supplied filters. |
 | `/t` | Search API tags with filtering and pagination. |
 | `/a` | Upload local media; owner only, with private confirmation. |
@@ -68,6 +68,14 @@ intent.
 | `/u` | Rescan local media; owner only. |
 
 Local media is stored under `data/memes`, `data/private` and `data/converted`.
+`private` is the historical name for the local NSFW category. Discord applies
+its age restrictions to `/f`, `/e` and `/t`, including opt-in for eligible users
+in direct messages with the bot. Threads use the age restriction of their parent.
+Guild delivery requires a server installation with permission
+to view the channel, send messages and attach files. `/a`, `/r`, `/i` and `/u`
+are owner-only administration. They handle uploads, library metadata and
+maintenance through private responses.
+
 Uploads awaiting confirmation remain in `data/.fgp-staging`, outside scanned
 categories. If a process crash leaves staging files, inspect them with the bot
 stopped before removing or recovering them.
@@ -86,11 +94,15 @@ stopped before removing or recovering them.
   In-flight candidates are reserved per channel until the operation finishes.
   A request can try up to three candidates from the original filtered results.
   History holds the latest 10,000 confirmed channel and media pairs and resets
-  on restart.
-- Media workflow statuses and controls stay private. Public delivery is a
-  separate attachment-only message. If the private panel becomes unavailable
-  before sending, the request stops. Confirmed sends still count if the final
-  status edit fails. An unconfirmed send asks the user to check the channel.
+  on restart. A network timeout or cancellation during upload temporarily
+  blocks that candidate in the channel for up to two minutes.
+- Search, progress, errors and confirmations use ephemeral responses.
+  Delivery can proceed after a transient progress edit failure. An expired
+  interaction or missing required confirmation stops delivery. Successful
+  uploads are recorded before the final status edit.
+- Channel delivery is an attachment-only message named with the SHA-256 of the
+  uploaded bytes and the actual file extension. The `/e` completion panel also
+  links to the original post.
 - Local and API conversions share two encoder slots and a 300-second total
   budget, including queueing and encoding attempts. Cancellation waits for active
   native filesystem/Pillow work before cleaning outputs. Static images over

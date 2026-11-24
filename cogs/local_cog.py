@@ -20,12 +20,15 @@ from cogs.views.decision import DecisionView
 from cogs.views.local_views import FileInfoPaginationView
 from config import CATEGORY_MAP, MEME_DIR, PRIVATE_DIR
 from core import is_owner_app
+from core.diagnostics import log_operation_error
 from core.discord_interaction_utils import (
     NO_MENTIONS,
+    defer_private,
+    edit_private_response,
     get_random_static_emoji,
     log_command_invocation,
     nsfw_context_error,
-    update_private_status,
+    try_private_status,
 )
 from core.exceptions import (
     MEDIA_FAILURE_TEXT,
@@ -61,7 +64,7 @@ class LocalCog(commands.Cog):
         """
         self.bot: FGPBot = bot
         self.delivery: LocalDeliveryService = LocalDeliveryService(
-            bot=bot,
+            get_file_manager=lambda: bot.file_manager,
             logger=logger,
             emoji_provider=self.get_random_emoji,
         )
@@ -85,13 +88,6 @@ class LocalCog(commands.Cog):
         """
         return get_random_static_emoji(guild, self.bot.emojis)
 
-    def _log_command(self, interaction: Interaction) -> None:
-        """Log command invocation metadata.
-
-        :param Interaction interaction: Interaction context.
-        """
-        log_command_invocation(logger, interaction)
-
     def format_file_info(self, file_record: FileRecord) -> discord.Embed:
         """Format file record information for display.
 
@@ -101,13 +97,15 @@ class LocalCog(commands.Cog):
         return self.delivery.format_file_info(file_record)
 
     @app_commands.command(name="m", description="Send a meme")
+    @app_commands.allowed_installs(guilds=True, users=False)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=False)
     async def meme(self, interaction: Interaction, *, identifier: str = "") -> None:
         """Send a meme to the channel by identifier or random guild-scoped pick.
 
         :param Interaction interaction: The interaction context.
         :param str identifier: Optional file identifier.
         """
-        self._log_command(interaction)
+        log_command_invocation(logger, interaction)
         if interaction.channel is None:
             _ = await interaction.response.send_message(
                 "No channel available",
@@ -118,7 +116,9 @@ class LocalCog(commands.Cog):
 
         await self._deliver_local(interaction, identifier, MEME)
 
-    @app_commands.command(name="f", description="Send a NSFW")
+    @app_commands.command(name="f", description="Send NSFW media", nsfw=True)
+    @app_commands.allowed_installs(guilds=True, users=False)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=False)
     async def private(self, interaction: Interaction, *, identifier: str = "") -> None:
         """Send a private file by identifier or random guild-scoped pick.
 
@@ -127,7 +127,7 @@ class LocalCog(commands.Cog):
         :param Interaction interaction: The interaction context.
         :param str identifier: Optional file identifier.
         """
-        self._log_command(interaction)
+        log_command_invocation(logger, interaction)
         error = nsfw_context_error(interaction)
         if error is not None:
             _ = await interaction.response.send_message(
@@ -163,33 +163,29 @@ class LocalCog(commands.Cog):
         if identifier:
             self._active_choices.add(actor_id)
         try:
-            _ = await interaction.response.defer(thinking=True, ephemeral=True)
-            search = (
-                "Searching for meme..."
-                if category == MEME
-                else "Searching for private..."
-            )
-            emoji = self.get_random_emoji(interaction.guild)
-            message = await update_private_status(interaction, f"{search} {emoji}")
-            if identifier:
-                await self.delivery.send_file_by_identifier(
-                    interaction,
-                    message,
-                    identifier,
-                    category,
-                    view_factory=DecisionView,
-                )
-            else:
-                await self.delivery.send_random_file(
-                    interaction,
-                    message,
-                    self.delivery.get_guild_id(interaction),
-                    category,
-                )
+            await defer_private(interaction)
+            async with asyncio.timeout(540):
+                await self._select_local_file(interaction, identifier, category)
+        except TimeoutError:
+            await try_private_status(interaction, "The media request timed out.")
         finally:
             self._active_deliveries.discard(task)
             if identifier:
                 self._active_choices.discard(actor_id)
+
+    async def _select_local_file(
+        self, interaction: Interaction, identifier: str, category: str
+    ) -> None:
+        """Refresh the panel if possible, then start the selected delivery flow."""
+        await self.delivery.try_status(
+            interaction, f"Searching for {category}...", require_active=True
+        )
+        if identifier:
+            await self.delivery.send_file_by_identifier(
+                interaction, identifier, category, view_factory=DecisionView
+            )
+        else:
+            await self.delivery.send_random_file(interaction, category)
 
     @app_commands.command(name="a", description="Add a file")
     @is_owner_app()
@@ -206,7 +202,7 @@ class LocalCog(commands.Cog):
         :param discord.Attachment file: The attachment to add.
         :param str category: Category key.
         """
-        self._log_command(interaction)
+        log_command_invocation(logger, interaction)
 
         if interaction.user.id != self.bot.owner_id:
             _ = await interaction.response.send_message(
@@ -225,36 +221,30 @@ class LocalCog(commands.Cog):
             return
         self._upload_task = asyncio.current_task()
         try:
-            _ = await interaction.response.defer(thinking=True, ephemeral=True)
-            message = await update_private_status(interaction, "Downloading file...")
+            await defer_private(interaction)
+            await try_private_status(
+                interaction, "Downloading file...", require_active=True
+            )
             async with asyncio.timeout(540):
-                await self._add_downloaded_file(interaction, message, file, category)
+                await self._add_downloaded_file(interaction, file, category)
         except InvalidCategoryError:
-            await self._report_upload_error(interaction, f"Invalid category {category}")
+            await try_private_status(interaction, f"Invalid category {category}")
         except FileTooLargeError:
-            await self._report_upload_error(
+            await try_private_status(
                 interaction, "Upload exceeds the 100 MiB input limit."
             )
         except MediaError as error:
-            await self._report_upload_error(
-                interaction, MEDIA_FAILURE_TEXT[error.reason]
-            )
+            await try_private_status(interaction, MEDIA_FAILURE_TEXT[error.reason])
         except TimeoutError:
-            await self._report_upload_error(
-                interaction, "The upload operation timed out."
-            )
+            await try_private_status(interaction, "The upload operation timed out.")
         except aiosqlite.Error as error:
-            logger.warning(
-                "Upload database operation failed (%s)", type(error).__name__
-            )
-            await self._report_upload_error(
+            log_operation_error(logger, "/a database write", error, unexpected=False)
+            await try_private_status(
                 interaction, MEDIA_FAILURE_TEXT[MediaFailure.DATABASE_ERROR]
             )
         except (OSError, discord.HTTPException) as error:
-            logger.warning(
-                "Upload file or interaction unavailable (%s)", type(error).__name__
-            )
-            await self._report_upload_error(
+            log_operation_error(logger, "/a upload", error, unexpected=False)
+            await try_private_status(
                 interaction, MEDIA_FAILURE_TEXT[MediaFailure.STORAGE_ERROR]
             )
         finally:
@@ -263,7 +253,6 @@ class LocalCog(commands.Cog):
     async def _add_downloaded_file(
         self,
         interaction: Interaction,
-        message: discord.InteractionMessage,
         attachment: discord.Attachment,
         category: str,
     ) -> None:
@@ -274,32 +263,25 @@ class LocalCog(commands.Cog):
                 record.file_hash
             )
             if existing is not None:
-                _ = await update_private_status(
+                await edit_private_response(
                     interaction,
-                    "File already exists in database!\n"
+                    content="File already exists in database!\n"
                     + self.delivery.format_record_display(existing),
+                    view=None,
                 )
                 return
             size = self.delivery.human_readable_size(record.file_size)
-            _ = await self.delivery.edit_message(
-                message, content=f"Downloaded {attachment.filename}\nSize: {size}"
+            await self.delivery.try_status(
+                interaction,
+                f"Downloaded {attachment.filename}\nSize: {size}",
             )
             await self.delivery.add_file_flow(
                 interaction,
-                message,
                 record,
                 view_factory=partial(DecisionView, compress_label="Compress"),
             )
         finally:
             await self.bot.file_manager.discard_pending_file(record)
-
-    @staticmethod
-    async def _report_upload_error(interaction: Interaction, text: str) -> None:
-        """Report a staged upload failure on the original private panel."""
-        try:
-            _ = await update_private_status(interaction, text)
-        except MediaError:
-            logger.debug("Private upload panel unavailable")
 
     @app_commands.command(name="r", description="Remove a file by hash (owner only)")
     @is_owner_app()
@@ -315,7 +297,7 @@ class LocalCog(commands.Cog):
         :param str file_hash: Hash of the file to remove.
         :param bool delete_from_disk: Whether to remove file(s) from disk too.
         """
-        self._log_command(interaction)
+        log_command_invocation(logger, interaction)
         if interaction.user.id != self.bot.owner_id:
             _ = await interaction.response.send_message(
                 "You are not in the whitelist",
@@ -324,17 +306,21 @@ class LocalCog(commands.Cog):
             )
             return
 
-        _ = await interaction.response.defer(thinking=True, ephemeral=True)
-        message = await update_private_status(interaction, "Looking up the file...")
+        await defer_private(interaction)
+        await try_private_status(
+            interaction, "Looking up the file...", require_active=True
+        )
         file_record = await self.bot.file_manager.get_file_record_by_hash(file_hash)
         if file_record is None:
-            _ = await self.delivery.edit_message(
-                message, content=f"File with hash `{file_hash}` not found in database."
+            await self.delivery.try_status(
+                interaction, f"File with hash `{file_hash}` not found in database."
             )
             return
 
-        _ = await self.delivery.edit_message(
-            message, content=f"Found file: {file_record.file_path.name}"
+        await self.delivery.try_status(
+            interaction,
+            f"Found file: {file_record.file_path.name}",
+            require_active=True,
         )
         try:
             if delete_from_disk:
@@ -352,13 +338,10 @@ class LocalCog(commands.Cog):
                     f"\nConverted file: `{file_record.converted_path}`"
                 )
 
-            _ = await self.delivery.edit_message(message, content=response_message)
         except (OSError, RuntimeError, aiosqlite.Error) as error:
-            logger.warning("File removal failed (%s)", type(error).__name__)
-            _ = await self.delivery.edit_message(
-                message,
-                content="Failed to remove file. See the bot log for details.",
-            )
+            log_operation_error(logger, "/r removal", error, unexpected=False)
+            response_message = "Failed to remove file. See the bot log for details."
+        await self.delivery.try_status(interaction, response_message)
 
     @app_commands.command(name="i", description="Show database info or file details")
     @is_owner_app()
@@ -368,39 +351,42 @@ class LocalCog(commands.Cog):
         :param Interaction interaction: The interaction context.
         :param str identifier: File identifier to search for.
         """
-        _ = await interaction.response.defer(thinking=True, ephemeral=True)
-        message = await update_private_status(
-            interaction, f"Searching for file: {identifier}"
+        await defer_private(interaction)
+        await try_private_status(
+            interaction, f"Searching for file: {identifier}", require_active=True
         )
 
         records = await self.bot.file_manager.find_files(identifier)
         if not records:
-            _ = await self.delivery.edit_message(
-                message,
+            await self.delivery.edit_status(
+                interaction,
                 content=f"File `{identifier}` not found.",
             )
             return
 
         if len(records) == 1:
-            _ = await self.delivery.edit_message(
-                message,
+            await self.delivery.edit_status(
+                interaction,
+                content=None,
                 embed=self.format_file_info(records[0]),
             )
             return
 
         view = FileInfoPaginationView(records, self, timeout=120)
         embed = view.get_current_embed(interaction)
-        _ = await self.delivery.edit_message(message=message, embed=embed, view=view)
+        await edit_private_response(interaction, content=None, embed=embed, view=view)
 
     @app_commands.command(name="u", description="Update file_manager")
     @is_owner_app()
     async def update(self, interaction: Interaction) -> None:
         """Update file manager by scanning for new and stale files."""
-        self._log_command(interaction)
-        _ = await interaction.response.defer(thinking=True, ephemeral=True)
-        _ = await update_private_status(interaction, "Scanning the media library...")
+        log_command_invocation(logger, interaction)
+        await defer_private(interaction)
+        await try_private_status(
+            interaction, "Scanning the media library...", require_active=True
+        )
         await self.bot.file_manager.load_all_files()
-        _ = await update_private_status(interaction, "Updated file_manager")
+        await try_private_status(interaction, "Updated file_manager")
 
 
 async def setup(bot: FGPBot) -> None:

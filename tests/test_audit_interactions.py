@@ -1,7 +1,6 @@
 """Audit regressions for ownership and canonical file identities."""
 
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import discord
 import pytest
@@ -62,9 +61,6 @@ async def test_remove_resolves_canonical_hash(
         double(FGPBot, file_manager=FileManager(database), owner_id=123, emojis=[])
     )
     harness = InteractionHarness()
-    harness.edit_original.return_value = double(
-        discord.WebhookMessage, edit=AsyncMock()
-    )
     query = record.converted_hash if converted else record.file_hash
     await invoke(cog.remove_file, cog, harness.interaction, file_hash=query)
     assert await database.get_file_record_by_hash(record.file_hash) is None

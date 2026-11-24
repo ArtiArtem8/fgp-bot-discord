@@ -3,6 +3,7 @@
 import asyncio
 import secrets
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -13,11 +14,16 @@ import pytest
 from cogs.api_cog import ApiCog
 from cogs.views.decision import DecisionView
 from core.api_client import ContentParams, MediaAPIClient
-from core.api_compressor import ApiCompressor, CompressionResult, CompressorConfig
-from core.discord_interaction_utils import report_command_error
-from core.exceptions import APIError, MediaError, MediaFailure
+from core.api_compressor import ApiCompressor, PreparedAttachment
+from core.discord_interaction_utils import (
+    edit_private_response,
+    nsfw_context_error,
+    report_command_error,
+)
+from core.exceptions import APIError, FileTooLargeError, MediaError, MediaFailure
 from core.models import MediaContent, MediaFile
 from core.models.enums import DateRange, FileType, MediaChoice, Rating, SortOrder
+from core.services import recent_media
 from core.services.recent_media import RecentMedia
 from main import FGPBot
 from tests.doubles import InteractionHarness, double
@@ -52,8 +58,15 @@ def api_fixture(*, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ApiCog:
         download_file=AsyncMock(return_value=b"downloaded"),
         canonical_post_url=canonical,
     )
-    cog = ApiCog(double(FGPBot, api_client=client, emojis=[]))
-    monkeypatch.setattr(cog, "_compressor", ApiCompressor(CompressorConfig(tmp_path)))
+    bot = double(
+        FGPBot,
+        api_client=client,
+        emojis=[],
+        tree=FGPBot().tree,
+        user=double(discord.ClientUser, id=999),
+    )
+    cog = ApiCog(bot)
+    monkeypatch.setattr(cog, "_compressor", ApiCompressor(tmp_path))
     return cog
 
 
@@ -61,7 +74,7 @@ def not_found() -> discord.NotFound:
     """Represent an unavailable Discord interaction or channel."""
     return discord.NotFound(
         double(aiohttp.ClientResponse, status=404, reason="Not Found"),
-        "Unknown interaction",
+        {"code": 10062, "message": "Unknown interaction"},
     )
 
 
@@ -85,7 +98,10 @@ async def test_deferred_visibility_contract(
         return [post(1)] if has_posts else []
 
     monkeypatch.setattr(api_cog.bot.api_client, "get_content", search)
+    encode = AsyncMock()
+    monkeypatch.setattr(ApiCompressor, "prepare_file", encode)
     await invoke(api_cog.posts, api_cog, harness.interaction, tags="private_tag")
+    encode.assert_not_awaited()
     harness.followup.assert_not_awaited()
     if not has_posts:
         assert panel_text(harness) == "No downloadable posts found 🙂"
@@ -97,7 +113,7 @@ async def test_deferred_visibility_contract(
     kwargs = harness.channel_send.call_args.kwargs
     file = kwargs["file"]
     assert isinstance(file, discord.File)
-    assert file.filename == "image.png"
+    assert file.filename == f"{sha256(b'downloaded').hexdigest()}.png"
     assert set(kwargs) == {"file", "nonce", "allowed_mentions"}
     mentions = kwargs["allowed_mentions"]
     assert isinstance(mentions, discord.AllowedMentions)
@@ -131,6 +147,22 @@ async def test_expired_interaction_never_sends_media(
     next_request = InteractionHarness()
     await invoke(api_cog.posts, api_cog, next_request.interaction)
     next_request.channel_send.assert_awaited_once()
+
+
+async def test_unpublished_decision_never_starts_alternate_delivery(
+    *, api_cog: ApiCog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed panel with required buttons cannot stand in for a user's choice."""
+    harness = InteractionHarness()
+    harness.edit_original.side_effect = TimeoutError()
+    search = AsyncMock(return_value=[post(1), post(2)])
+    download = AsyncMock(side_effect=MediaError(MediaFailure.DOWNLOAD_LIMIT_EXCEEDED))
+    monkeypatch.setattr(api_cog.bot.api_client, "get_content", search)
+    monkeypatch.setattr(api_cog.bot.api_client, "download_file", download)
+    await invoke(api_cog.posts, api_cog, harness.interaction)
+    download.assert_awaited_once()
+    harness.channel_send.assert_not_awaited()
+    harness.followup.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -191,7 +223,8 @@ async def test_duplicate_request_and_shutdown(
 
 
 @pytest.mark.parametrize(
-    "channel", [None, double(discord.TextChannel, nsfw=False), double(discord.Thread)]
+    "channel",
+    [None, double(discord.TextChannel, is_nsfw=lambda: False), double(discord.Thread)],
 )
 async def test_context_rejected_before_network(
     *, api_cog: ApiCog, channel: object, monkeypatch: pytest.MonkeyPatch
@@ -204,11 +237,130 @@ async def test_context_rejected_before_network(
     harness.defer.assert_not_awaited()
 
 
+@pytest.mark.parametrize("parent_age_flag", [None, False, True])
+def test_thread_context_uses_discord_parent_policy(
+    *, parent_age_flag: bool | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Threads are age-restricted only when their known parent is restricted."""
+    parent = (
+        None
+        if parent_age_flag is None
+        else double(discord.ForumChannel, is_nsfw=lambda: parent_age_flag)
+    )
+    thread = double(discord.Thread, parent=parent)
+    monkeypatch.setattr(thread, "is_nsfw", lambda: discord.Thread.is_nsfw(thread))
+    interaction = InteractionHarness().interaction
+    monkeypatch.setattr(interaction, "channel", thread)
+    assert (nsfw_context_error(interaction) is None) == (parent_age_flag is True)
+
+
+async def test_direct_message_uses_discord_opt_in_and_bot_channel(
+    *, api_cog: ApiCog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SDK delivers the registered command in the bot's DM context."""
+    harness = InteractionHarness()
+    monkeypatch.setattr(harness.interaction, "guild_id", None)
+    monkeypatch.setattr(harness.interaction, "is_guild_integration", lambda: False)
+    channel = double(discord.DMChannel, id=456, send=harness.channel_send)
+    monkeypatch.setattr(harness.interaction, "channel", channel)
+    await invoke(api_cog.posts, api_cog, harness.interaction)
+    harness.channel_send.assert_awaited_once()
+    group = double(discord.Interaction, channel=double(discord.GroupChannel))
+    assert nsfw_context_error(group) is not None
+
+
+@pytest.mark.parametrize("condition", ["age flag", "attach files", "installation"])
+async def test_post_delivery_rechecks_access_after_download(
+    *, api_cog: ApiCog, monkeypatch: pytest.MonkeyPatch, condition: str
+) -> None:
+    """A ready attachment stays unpublished when the destination is ineligible."""
+    harness = InteractionHarness()
+
+    async def download(_url: str) -> bytes:
+        if condition == "age flag":
+            monkeypatch.setattr(
+                harness.interaction,
+                "channel",
+                double(discord.TextChannel, is_nsfw=lambda: False),
+            )
+        elif condition == "attach files":
+            monkeypatch.setattr(
+                harness.interaction,
+                "app_permissions",
+                discord.Permissions(view_channel=True, send_messages=True),
+            )
+        else:
+            monkeypatch.setattr(
+                harness.interaction, "is_guild_integration", lambda: False
+            )
+        return b"synthetic image"
+
+    monkeypatch.setattr(api_cog.bot.api_client, "download_file", download)
+    await invoke(api_cog.posts, api_cog, harness.interaction)
+    harness.channel_send.assert_not_awaited()
+    assert "cannot send media" in panel_text(harness)
+
+
+@pytest.mark.parametrize("failure", [TimeoutError(), OSError(), "forbidden"])
+async def test_optional_status_failure_does_not_block_a_ready_post(
+    *, api_cog: ApiCog, failure: Exception | str
+) -> None:
+    """Temporary and forbidden status failures leave delivery available."""
+    harness = InteractionHarness()
+    if failure == "forbidden":
+        failure = discord.Forbidden(
+            double(aiohttp.ClientResponse, status=403, reason="Forbidden"), "secret"
+        )
+    assert isinstance(failure, Exception)
+    harness.edit_original.side_effect = failure
+    with pytest.raises(MediaError) as error:
+        await edit_private_response(harness.interaction, content="status")
+    expected = (
+        MediaFailure.STATUS_FORBIDDEN
+        if isinstance(failure, discord.Forbidden)
+        else MediaFailure.STATUS_UNAVAILABLE
+    )
+    assert error.value.reason == expected
+    await invoke(api_cog.posts, api_cog, harness.interaction)
+    harness.channel_send.assert_awaited_once()
+    harness.followup.assert_not_awaited()
+
+
+async def test_cancellation_during_upload_blocks_repeat_until_expiry(
+    *, api_cog: ApiCog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancellation during upload leaves no receipt and briefly blocks repeats."""
+    harness = InteractionHarness()
+    started, release = asyncio.Event(), asyncio.Event()
+    now = 500.0
+
+    async def send(**_kwargs: object) -> None:
+        started.set()
+        _ = await release.wait()
+
+    # Replace only the history clock, preserving asyncio's own event-loop clock.
+    monkeypatch.setattr(recent_media, "monotonic", lambda: now)
+    harness.channel_send.side_effect = send
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(invoke(api_cog.posts, api_cog, harness.interaction))
+        _ = await started.wait()
+        _ = task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    retry = InteractionHarness()
+    await invoke(api_cog.posts, api_cog, retry.interaction)
+    retry.channel_send.assert_not_awaited()
+    assert "did not confirm delivery" in panel_text(retry)
+    now += 121
+    await invoke(api_cog.posts, api_cog, retry.interaction)
+    retry.channel_send.assert_awaited_once()
+
+
 @pytest.mark.parametrize("failure", [None, not_found(), TimeoutError()])
 async def test_delivery_history_tracks_confirmation_before_status(
     *, api_cog: ApiCog, failure: Exception | None
 ) -> None:
-    """Refused and unknown results stay eligible; an acknowledged send is recorded."""
+    """Refusals stay eligible; uncertain and confirmed uploads block a repeat."""
     first, second = InteractionHarness(), InteractionHarness()
 
     async def upload(**_kwargs: object) -> discord.Message:
@@ -227,6 +379,9 @@ async def test_delivery_history_tracks_confirmation_before_status(
     if failure is None:
         second.channel_send.assert_not_awaited()
         assert "already sent" in panel_text(second)
+    elif isinstance(failure, TimeoutError):
+        second.channel_send.assert_not_awaited()
+        assert "did not confirm delivery" in panel_text(second)
     else:
         second.channel_send.assert_awaited_once()
 
@@ -241,16 +396,7 @@ async def test_channel_and_user_can_continue_during_decision(
     monkeypatch.setattr(
         ApiCompressor,
         "prepare_file",
-        AsyncMock(
-            return_value=CompressionResult(
-                data=None,
-                filename="image.png",
-                was_compressed=True,
-                original_size=10,
-                final_size=6,
-                target_size=4,
-            )
-        ),
+        AsyncMock(side_effect=FileTooLargeError(6, 4, original_size=10)),
     )
     first, second = InteractionHarness(), InteractionHarness()
     first.interaction.filesize_limit = 4
@@ -290,16 +436,7 @@ async def test_another_result_reuses_filters_and_links_actual_post(
     monkeypatch.setattr(
         ApiCompressor,
         "prepare_file",
-        AsyncMock(
-            return_value=CompressionResult(
-                data=None,
-                filename="image.png",
-                was_compressed=True,
-                original_size=8,
-                final_size=6,
-                target_size=4,
-            )
-        ),
+        AsyncMock(side_effect=FileTooLargeError(6, 4, original_size=8)),
     )
     harness = InteractionHarness()
     harness.interaction.filesize_limit = 4
@@ -338,19 +475,21 @@ def test_recent_media_history_is_bounded_and_reservations_are_owned() -> None:
     """Bound successful history and protect foreign reservations."""
     history = RecentMedia(capacity=2)
     first, second = object(), object()
-    assert history.reserve(1, "a", first)
-    assert not history.reserve(1, "a", second)
+    assert history.reserve_random(1, ["a"], first) == "a"
+    assert history.reserve_random(1, ["a"], second) is None
     history.release(1, "a", second)
     assert history.is_reserved(1, "a")
     assert not history.contains(1, "a")
-    history.confirm(1, "a", first, message_id=123)
+    history.confirm(1, "a", second)
+    assert not history.contains(1, "a")
+    history.confirm(1, "a", first)
     assert not history.is_reserved(1, "a")
     assert history.contains(1, "a")
-    history.remember(2, "b")
-    history.remember(1, "a")
-    history.remember(3, "c")
-    assert history.contains(1, "a")
-    assert not history.contains(2, "b")
+    assert history.reserve_random(2, ["b"], second) == "b"
+    history.confirm(2, "b", second)
+    assert history.reserve_random(3, ["c"], first) == "c"
+    history.confirm(3, "c", first)
+    assert not history.contains(1, "a")
     assert not history.contains(2, "a")
     with pytest.raises(ValueError, match="positive"):
         _ = RecentMedia(capacity=0)
@@ -369,7 +508,7 @@ async def test_duplicate_history_is_per_channel(
     assert "posts/22" in panel_text(second)
     third = InteractionHarness()
     third.interaction.channel = double(
-        discord.TextChannel, id=999, nsfw=True, send=third.channel_send
+        discord.TextChannel, id=999, is_nsfw=lambda: True, send=third.channel_send
     )
     await invoke(api_cog.posts, api_cog, third.interaction)
     third.channel_send.assert_awaited_once()
@@ -418,16 +557,9 @@ async def test_api_gif_decision_uses_alternate_or_releases_on_expiry(
     monkeypatch.setattr(
         api_cog.bot.api_client, "get_content", AsyncMock(return_value=[gif])
     )
-    standard = CompressionResult(
-        data=None,
-        filename="animation.gif",
-        was_compressed=True,
-        original_size=10,
-        final_size=7,
-        target_size=4,
-    )
-    alternative = replace(standard, data=b"mp4", filename="video.mp4", final_size=3)
-    encode = AsyncMock(side_effect=[standard, alternative])
+    oversized = FileTooLargeError(7, 4, original_size=10)
+    alternative = PreparedAttachment(b"mp4", ".mp4", original_size=10)
+    encode = AsyncMock(side_effect=[oversized, alternative])
     monkeypatch.setattr(ApiCompressor, "prepare_file", encode)
     harness = InteractionHarness()
     harness.interaction.filesize_limit = 4

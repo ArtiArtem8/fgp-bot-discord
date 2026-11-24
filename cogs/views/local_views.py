@@ -55,7 +55,7 @@ class FileInfoPaginationView(ui.View):
         embed = self.presenter.format_file_info(current_record)
         pagination_info = f" | Page {current_index + 1}/{len(self.records)}"
         emoji = self.presenter.get_random_emoji(interaction.guild)
-        _ = embed.add_field(name="", value=emoji)
+        _ = embed.add_field(name=" ", value=emoji)
         _ = embed.set_footer(text=(embed.footer.text or "") + pagination_info)
         return embed
 

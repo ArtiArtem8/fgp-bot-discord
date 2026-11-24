@@ -1,10 +1,11 @@
 """Bounded, process-local history of successful media sends per channel."""
 
-import asyncio
 import secrets
 from collections import OrderedDict
 from collections.abc import Iterable
-from weakref import WeakValueDictionary
+from time import monotonic
+
+_UNCERTAIN_SECONDS = 120
 
 
 class RecentMedia:
@@ -16,25 +17,13 @@ class RecentMedia:
             msg = "Media history capacity must be positive"
             raise ValueError(msg)
         self._capacity: int = capacity
-        self._sent: OrderedDict[tuple[int, str], int | None] = OrderedDict()
-        self._locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+        self._sent: OrderedDict[tuple[int, str], None] = OrderedDict()
         self._reserved: dict[tuple[int, str], object] = {}
-
-    def lock_for(self, channel_id: int) -> asyncio.Lock:
-        """Return the lock covering candidate selection in a chat."""
-        return self._locks.setdefault(channel_id, asyncio.Lock())
+        self._uncertain: OrderedDict[tuple[int, str], float] = OrderedDict()
 
     def is_reserved(self, channel_id: int, media_hash: str) -> bool:
         """Check whether an active operation owns this candidate."""
         return (channel_id, media_hash) in self._reserved
-
-    def reserve(self, channel_id: int, media_hash: str, owner: object) -> bool:
-        """Claim a candidate under the selection lock."""
-        key = (channel_id, media_hash)
-        if key in self._sent or key in self._reserved:
-            return False
-        self._reserved[key] = owner
-        return True
 
     def release(self, channel_id: int, media_hash: str, owner: object) -> None:
         """Release only this operation's reservation, including on cancellation."""
@@ -42,16 +31,34 @@ class RecentMedia:
         if self._reserved.get(key) is owner:
             del self._reserved[key]
 
-    def confirm(
-        self, channel_id: int, media_hash: str, owner: object, *, message_id: int
-    ) -> None:
-        """Record the send and remove the reservation without yielding."""
-        if self._reserved.get((channel_id, media_hash)) is owner:
-            self.remember(channel_id, media_hash, message_id=message_id)
+    def confirm(self, channel_id: int, media_hash: str, owner: object) -> None:
+        """Replace the caller's reservation with a confirmed send."""
+        key = (channel_id, media_hash)
+        if self._reserved.get(key) is not owner:
+            return
+        self._sent[key] = None
+        del self._reserved[key]
+        if len(self._sent) > self._capacity:
+            _ = self._sent.popitem(last=False)
+
+    def mark_uncertain(self, channel_id: int, media_hash: str, owner: object) -> None:
+        """Temporarily block a candidate when Discord might have accepted its upload."""
+        key = (channel_id, media_hash)
+        if self._reserved.get(key) is owner:
+            self._uncertain[key] = monotonic() + _UNCERTAIN_SECONDS
             self.release(channel_id, media_hash, owner)
+            if len(self._uncertain) > self._capacity:
+                _ = self._uncertain.popitem(last=False)
+
+    def is_uncertain(self, channel_id: int, media_hash: str) -> bool:
+        """Check temporary uncertainty without recording successful delivery."""
+        now = monotonic()
+        while self._uncertain and next(iter(self._uncertain.values())) <= now:
+            _ = self._uncertain.popitem(last=False)
+        return (channel_id, media_hash) in self._uncertain
 
     def contains(self, channel_id: int, media_hash: str) -> bool:
-        """Check successful sends only; failed or cancelled uploads remain eligible."""
+        """Check successful sends only."""
         return (channel_id, media_hash) in self._sent
 
     def available(self, channel_id: int, media_hash: str) -> bool:
@@ -59,25 +66,16 @@ class RecentMedia:
         return not (
             self.contains(channel_id, media_hash)
             or self.is_reserved(channel_id, media_hash)
+            or self.is_uncertain(channel_id, media_hash)
         )
 
-    async def reserve_random(
+    def reserve_random(
         self, channel_id: int, candidates: Iterable[str], owner: object
     ) -> str | None:
-        """Pick and reserve one available candidate under the channel lock."""
-        async with self.lock_for(channel_id):
-            eligible = [key for key in candidates if self.available(channel_id, key)]
-            if not eligible:
-                return None
-            key = secrets.choice(eligible)
-            return key if self.reserve(channel_id, key, owner) else None
-
-    def remember(
-        self, channel_id: int, media_hash: str, *, message_id: int | None = None
-    ) -> None:
-        """Record a successful send, evicting the oldest history entry if full."""
-        key = (channel_id, media_hash)
-        self._sent[key] = message_id
-        self._sent.move_to_end(key)
-        if len(self._sent) > self._capacity:
-            _ = self._sent.popitem(last=False)
+        """Pick and claim one available candidate without yielding the event loop."""
+        eligible = [key for key in candidates if self.available(channel_id, key)]
+        if not eligible:
+            return None
+        key = secrets.choice(eligible)
+        self._reserved[channel_id, key] = owner
+        return key

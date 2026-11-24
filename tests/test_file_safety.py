@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from core.api_compressor import ApiCompressor, CompressorConfig
+from core.api_compressor import ApiCompressor
 from utils.async_file_utils import hash_file
 from utils.media.video import allocate_bitrates
 
@@ -59,7 +59,8 @@ async def test_compression_cleans_both_owned_files(
         return result
 
     monkeypatch.setattr("utils.media.compression.compress_image", compress)
-    compressor = ApiCompressor(CompressorConfig(tmp_path, 2))
-    result = await compressor.compress_if_needed(b"large", "file.png")
+    compressor = ApiCompressor(tmp_path)
+    async with compressor.staged_source(b"large", ".png") as source:
+        result = await compressor.prepare_file(source, target_size=2)
     assert result.data == b"ok"
     assert await asyncio.to_thread(lambda: list(tmp_path.iterdir())) == [unrelated]
