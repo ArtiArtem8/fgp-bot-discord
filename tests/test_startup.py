@@ -130,7 +130,7 @@ async def test_acknowledged_private_error_uses_safe_traceback(
 async def test_command_sync_serializes_age_restrictions(
     *, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Capture age restrictions in the SDK's actual registration payload."""
+    """Capture the SDK's actual registration payload and verify menu cleanup."""
     bot = FGPBot()
     sync = AsyncMock(return_value=[])
     monkeypatch.setattr(bot.http, "bulk_upsert_global_commands", sync)
@@ -153,11 +153,18 @@ async def test_command_sync_serializes_age_restrictions(
             "e",
             "f",
             "t",
+            "Post Info",
         }
         for command in ("e", "f", "m"):
             assert by_name[command]["integration_types"] == [0]
-        for command in ("e", "f", "t"):
+        for command in ("e", "f", "t", "Post Info"):
             assert by_name[command]["contexts"] == [0, 1]
+        assert by_name["Post Info"]["type"] == discord.AppCommandType.message.value
+        await bot.unload_extension("cogs.api_cog")
+        assert (
+            bot.tree.get_command("Post Info", type=discord.AppCommandType.message)
+            is None
+        )
 
 
 def test_import_does_not_create_resources() -> None:

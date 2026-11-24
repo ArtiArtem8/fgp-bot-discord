@@ -15,7 +15,7 @@
 
 import logging
 
-from discord import HTTPException, Message
+from discord import HTTPException, Message, app_commands
 from discord.ext import commands
 from rapidfuzz import process, utils
 
@@ -55,7 +55,11 @@ class PrefixBlockerCog(commands.Cog):
 
         raw_content = message.content.removeprefix(pref).strip()
 
-        slash_commands = [cmd.name for cmd in self.bot.tree.get_commands()]
+        slash_commands = [
+            cmd.name
+            for cmd in self.bot.tree.get_commands()
+            if not isinstance(cmd, app_commands.ContextMenu)
+        ]
 
         suggestion = None
         if slash_commands:

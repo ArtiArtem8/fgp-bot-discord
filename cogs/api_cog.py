@@ -14,7 +14,7 @@ import discord
 from discord import Interaction, app_commands
 from discord.ext import commands
 
-from cogs.views.api_views import TagSearchView
+from cogs.views.api_views import TagSearchView, post_info_embed
 from cogs.views.decision import DecisionView
 from core.api_client import ContentParams
 from core.api_compressor import ApiCompressor, PreparedAttachment
@@ -71,10 +71,27 @@ class ApiCog(commands.Cog):
         self._compressor: ApiCompressor = ApiCompressor()
         self._active_users: dict[int, asyncio.Task[object]] = {}
         self._recent_media: RecentMedia = RecentMedia()
+        self._post_info_menu: app_commands.ContextMenu = app_commands.ContextMenu(
+            name="Post Info",
+            callback=self.post_info,
+            nsfw=True,
+            allowed_contexts=app_commands.AppCommandContext(
+                guild=True, dm_channel=True, private_channel=False
+            ),
+        )
+
+    @override
+    async def cog_load(self) -> None:
+        """Register the message command when Discord loads the cog."""
+        self.bot.tree.add_command(self._post_info_menu)
 
     @override
     async def cog_unload(self) -> None:
-        """Drain requests before the API client closes."""
+        """Remove this cog's menu and drain requests before the API client closes."""
+        tree = self.bot.tree
+        menu = self._post_info_menu
+        if tree.get_command(menu.name, type=menu.type) is menu:
+            _ = tree.remove_command(menu.name, type=menu.type)
         await cancel_owned_tasks(self._active_users.values())
 
     def _with_emoji(self, interaction: Interaction, content: str) -> str:
@@ -250,7 +267,13 @@ class ApiCog(commands.Cog):
                 message = await self._upload_candidate(
                     interaction, result, post, channel_id=channel_id, owner=owner
                 )
-                self._recent_media.confirm(channel_id, key, owner)
+                self._recent_media.confirm(
+                    channel_id,
+                    key,
+                    owner,
+                    message_id=message.id,
+                    post_id=post.content_id,
+                )
                 logger.info(
                     "/e delivered post %d as message %d", post.content_id, message.id
                 )
@@ -480,6 +503,60 @@ class ApiCog(commands.Cog):
         )
         # Initial display
         await view.update_display(interaction)
+
+    def _known_post(
+        self, interaction: Interaction, message: discord.Message
+    ) -> int | None:
+        """Trust only a bot-authored message visible in the invoking channel."""
+        bot_user = self.bot.user
+        if (
+            bot_user is None
+            or message.author.id != bot_user.id
+            or message.channel.id != interaction.channel_id
+        ):
+            return None
+        if interaction.guild_id is not None and not (
+            interaction.permissions.view_channel
+            and interaction.permissions.read_message_history
+        ):
+            return None
+        return self._recent_media.post_for_message(message.channel.id, message.id)
+
+    async def post_info(
+        self, interaction: Interaction, message: discord.Message
+    ) -> None:
+        """Open current metadata privately for a confirmed /e receipt."""
+        log_command_invocation(logger, interaction)
+        if not await self._validate_context(interaction):
+            return
+        post_id = self._known_post(interaction, message)
+        if post_id is None:
+            _ = await interaction.response.send_message(
+                "No recent source post is known for this message.",
+                ephemeral=True,
+                allowed_mentions=NO_MENTIONS,
+            )
+            return
+
+        await defer_private(interaction)
+        try:
+            post = await self.bot.api_client.get_post_details(post_id)
+        except (APIError, aiohttp.ClientError, TimeoutError) as error:
+            log_operation_error(
+                logger, f"Post Info lookup for post {post_id}", error, unexpected=False
+            )
+            await self._finish_status(
+                interaction, "Post information is temporarily unavailable."
+            )
+            return
+        if post is None:
+            await self._finish_status(interaction, "The source post is unavailable.")
+            return
+        if (error := nsfw_context_error(interaction)) is not None:
+            await self._finish_status(interaction, error)
+            return
+        url = self.bot.api_client.canonical_post_url(post_id)
+        await edit_private_response(interaction, embed=post_info_embed(post, url))
 
 
 async def setup(bot: FGPBot) -> None:

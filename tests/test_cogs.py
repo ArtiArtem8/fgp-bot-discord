@@ -379,6 +379,27 @@ async def test_extension_registration() -> None:
         await bot.close()
 
 
+async def test_prefix_does_not_suggest_message_menu() -> None:
+    """A message command never becomes a slash-command suggestion."""
+    bot = FGPBot()
+    bot.get_prefix = AsyncMock(return_value="!fgp")
+    async with bot:
+        await ApiCog(bot).cog_load()
+        reply = AsyncMock()
+        message = double(
+            discord.Message,
+            content="!fgp Post Info",
+            author=double(discord.User, bot=False),
+            reply=reply,
+        )
+        await PrefixBlockerCog(bot).on_message(message)
+        reply.assert_awaited_once_with(
+            "Префиксы убраны; воспользуйтесь слэш-командами.",
+            mention_author=False,
+            delete_after=30,
+        )
+
+
 @pytest.mark.parametrize(
     ("query", "available", "expected"),
     [

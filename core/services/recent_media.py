@@ -3,9 +3,18 @@
 import secrets
 from collections import OrderedDict
 from collections.abc import Iterable
+from dataclasses import dataclass
 from time import monotonic
 
 _UNCERTAIN_SECONDS = 120
+
+
+@dataclass(frozen=True, slots=True)
+class _ConfirmedSend:
+    """Discord message ID and source post ID for a confirmed upload."""
+
+    message_id: int
+    post_id: int
 
 
 class RecentMedia:
@@ -17,7 +26,7 @@ class RecentMedia:
             msg = "Media history capacity must be positive"
             raise ValueError(msg)
         self._capacity: int = capacity
-        self._sent: OrderedDict[tuple[int, str], None] = OrderedDict()
+        self._sent: OrderedDict[tuple[int, str], _ConfirmedSend] = OrderedDict()
         self._reserved: dict[tuple[int, str], object] = {}
         self._uncertain: OrderedDict[tuple[int, str], float] = OrderedDict()
 
@@ -31,12 +40,20 @@ class RecentMedia:
         if self._reserved.get(key) is owner:
             del self._reserved[key]
 
-    def confirm(self, channel_id: int, media_hash: str, owner: object) -> None:
+    def confirm(
+        self,
+        channel_id: int,
+        media_hash: str,
+        owner: object,
+        *,
+        message_id: int,
+        post_id: int,
+    ) -> None:
         """Replace the caller's reservation with a confirmed send."""
         key = (channel_id, media_hash)
         if self._reserved.get(key) is not owner:
             return
-        self._sent[key] = None
+        self._sent[key] = _ConfirmedSend(message_id, post_id)
         del self._reserved[key]
         if len(self._sent) > self._capacity:
             _ = self._sent.popitem(last=False)
@@ -79,3 +96,10 @@ class RecentMedia:
         key = secrets.choice(eligible)
         self._reserved[channel_id, key] = owner
         return key
+
+    def post_for_message(self, channel_id: int, message_id: int) -> int | None:
+        """Look up provenance for a confirmed message in the selected channel."""
+        for (sent_channel, _), sent in self._sent.items():
+            if sent_channel == channel_id and sent.message_id == message_id:
+                return sent.post_id
+        return None

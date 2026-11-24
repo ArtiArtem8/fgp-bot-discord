@@ -23,6 +23,7 @@ from core.discord_interaction_utils import (
 from core.exceptions import APIError, FileTooLargeError, MediaError, MediaFailure
 from core.models import MediaContent, MediaFile
 from core.models.enums import DateRange, FileType, MediaChoice, Rating, SortOrder
+from core.models.media_content import PostDetails
 from core.services import recent_media
 from core.services.recent_media import RecentMedia
 from main import FGPBot
@@ -351,9 +352,133 @@ async def test_cancellation_during_upload_blocks_repeat_until_expiry(
     await invoke(api_cog.posts, api_cog, retry.interaction)
     retry.channel_send.assert_not_awaited()
     assert "did not confirm delivery" in panel_text(retry)
+    viewer = InteractionHarness()
+    receipt = double(
+        discord.Message,
+        id=789,
+        author=api_cog.bot.user,
+        channel=viewer.interaction.channel,
+    )
+    await api_cog.post_info(viewer.interaction, receipt)
+    viewer.respond.assert_awaited_once()
+    viewer.defer.assert_not_awaited()
     now += 121
     await invoke(api_cog.posts, api_cog, retry.interaction)
     retry.channel_send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case", ["known", "unknown", "other bot", "no history access"])
+async def test_post_info_uses_only_confirmed_message_id(
+    *, api_cog: ApiCog, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Another viewer can inspect a confirmed receipt; a lookalike has no provenance."""
+    original = InteractionHarness()
+    original.edit_original.side_effect = [None, None, None, not_found()]
+    await invoke(api_cog.posts, api_cog, original.interaction)
+    original.channel_send.assert_awaited_once()
+    viewer = InteractionHarness()
+    monkeypatch.setattr(viewer.interaction, "user", double(discord.User, id=701))
+    if case == "no history access":
+        monkeypatch.setattr(
+            viewer.interaction, "permissions", discord.Permissions(view_channel=True)
+        )
+    author = (
+        double(discord.User, id=707, bot=True)
+        if case == "other bot"
+        else api_cog.bot.user
+    )
+    message = double(
+        discord.Message,
+        id=788 if case == "unknown" else 789,
+        author=author,
+        channel=viewer.interaction.channel,
+        content="https://example.invalid/posts/1",
+    )
+    details = PostDetails.model_validate(
+        {
+            "id": 1,
+            "rating": "s",
+            "files": {"meta": {"duration": 3.95}},
+            "uploader_name": "neutral_uploader",
+            "stats": {"score": {"up": 0, "down": -2, "total": -2}, "fav_count": 0},
+            "tags": {
+                "artist": ["@everyone https://evil.invalid `<script>`"]
+                + ["𐐀" * 200] * 399,
+                "character": ["character_name_(series)"],
+                "copyright": ["sample_series"],
+                "species": ["sample_species", "mr._wolf", "a+b"],
+                "general": ["𐐀" * 200] * 25,
+            },
+            "sources": [
+                "https://art.example.invalid/post?token=synthetic-secret",
+                "https://media.example.invalid/",
+                "https://gallery.example.invalid/",
+                "https://omitted.example.invalid/",
+            ],
+        }
+    )
+    lookup = AsyncMock(return_value=details)
+    monkeypatch.setattr(api_cog.bot.api_client, "get_post_details", lookup)
+    await api_cog.post_info(viewer.interaction, message)
+    viewer.channel_send.assert_not_awaited()
+    if case != "known":
+        lookup.assert_not_awaited()
+        viewer.respond.assert_awaited_once()
+        assert viewer.respond.call_args is not None
+        assert viewer.respond.call_args.kwargs["ephemeral"] is True
+        return
+    lookup.assert_awaited_once_with(1)
+    viewer.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+    assert viewer.edit_original.call_args is not None
+    embed = viewer.edit_original.call_args.kwargs["embed"]
+    assert isinstance(embed, discord.Embed)
+    assert embed.url == "https://posts.invalid/posts/1"
+    assert len(embed) < 6000
+    assert len(embed.fields) <= 25
+    fields = {field.name: field.value for field in embed.fields}
+    for value in fields.values():
+        assert value is not None
+        assert len(value.encode("utf-16-le")) // 2 <= 1024
+    assert fields["Score"] == "-2"
+    assert fields["Favorites"] == "0"
+    assert fields["Comments"] == "Unavailable"
+    assert fields["Uploaded by"] == "`neutral_uploader`"
+    assert fields["Duration"] == "3.95 s"
+    assert fields["Votes"] == "↑ 0 · ↓ 2"
+    assert fields["Characters"] == "`character_name_(series)`"
+    assert fields["Series"] == "`sample_series`"
+    assert fields["Species"] == "`sample_species`, `mr._wolf`, `a+b`"
+    assert fields["Source sites"] == (
+        "`art.example.invalid`, `media.example.invalid`, `gallery.example.invalid`, …"
+    )
+    tags = fields["General tags"]
+    assert tags is not None
+    assert tags.endswith("…")
+    artists = fields["Artists"] or ""
+    assert artists.endswith("…")
+    assert "@everyone" not in artists
+    assert "https://" not in artists
+    assert embed.image.url is None
+
+
+async def test_post_info_reports_removed_post_privately(
+    *, api_cog: ApiCog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing post finishes the deferred response without publishing anything."""
+    harness = InteractionHarness()
+    await invoke(api_cog.posts, api_cog, InteractionHarness().interaction)
+    message = double(
+        discord.Message,
+        id=789,
+        author=api_cog.bot.user,
+        channel=harness.interaction.channel,
+    )
+    lookup = AsyncMock(return_value=None)
+    monkeypatch.setattr(api_cog.bot.api_client, "get_post_details", lookup)
+    await api_cog.post_info(harness.interaction, message)
+    lookup.assert_awaited_once_with(1)
+    assert "source post is unavailable" in panel_text(harness)
+    harness.channel_send.assert_not_awaited()
 
 
 @pytest.mark.parametrize("failure", [None, not_found(), TimeoutError()])
@@ -480,16 +605,20 @@ def test_recent_media_history_is_bounded_and_reservations_are_owned() -> None:
     history.release(1, "a", second)
     assert history.is_reserved(1, "a")
     assert not history.contains(1, "a")
-    history.confirm(1, "a", second)
-    assert not history.contains(1, "a")
-    history.confirm(1, "a", first)
+    history.confirm(1, "a", second, message_id=122, post_id=55)
+    assert history.post_for_message(1, 122) is None
+    history.confirm(1, "a", first, message_id=123, post_id=56)
     assert not history.is_reserved(1, "a")
     assert history.contains(1, "a")
+    assert history.post_for_message(1, 123) == 56
+    assert history.post_for_message(2, 123) is None
     assert history.reserve_random(2, ["b"], second) == "b"
-    history.confirm(2, "b", second)
+    history.confirm(2, "b", second, message_id=124, post_id=57)
     assert history.reserve_random(3, ["c"], first) == "c"
-    history.confirm(3, "c", first)
+    history.confirm(3, "c", first, message_id=125, post_id=58)
     assert not history.contains(1, "a")
+    assert history.post_for_message(1, 123) is None
+    assert history.post_for_message(2, 124) == 57
     assert not history.contains(2, "a")
     with pytest.raises(ValueError, match="positive"):
         _ = RecentMedia(capacity=0)

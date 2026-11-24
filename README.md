@@ -62,6 +62,7 @@ intent.
 | `/f` | Send local age-restricted media from the `private` category. |
 | `/e` | Send random API media matching the supplied filters. |
 | `/t` | Search API tags with filtering and pagination. |
+| **Apps → Post Info** | Open a private summary of the source post for a recent `/e` message. |
 | `/a` | Upload local media; owner only, with private confirmation. |
 | `/r` | Remove a local file; owner only. |
 | `/i` | Inspect local file metadata; owner only. |
@@ -69,9 +70,9 @@ intent.
 
 Local media is stored under `data/memes`, `data/private` and `data/converted`.
 `private` is the historical name for the local NSFW category. Discord applies
-its age restrictions to `/f`, `/e` and `/t`, including opt-in for eligible users
-in direct messages with the bot. Threads use the age restriction of their parent.
-Guild delivery requires a server installation with permission
+its age restrictions to `/f`, `/e`, `/t` and **Post Info**, including opt-in for
+eligible users in direct messages with the bot. Threads use the age restriction
+of their parent. Guild delivery requires a server installation with permission
 to view the channel, send messages and attach files. `/a`, `/r`, `/i` and `/u`
 are owner-only administration. They handle uploads, library metadata and
 maintenance through private responses.
@@ -96,6 +97,12 @@ stopped before removing or recovering them.
   History holds the latest 10,000 confirmed channel and media pairs and resets
   on restart. A network timeout or cancellation during upload temporarily
   blocks that candidate in the channel for up to two minutes.
+- Use **Apps → Post Info** on a confirmed `/e` message to see the source link,
+  original file details, rating, artists, uploader, votes, favorites and comments.
+  The card also shows source domains and a preview of character, series, species
+  and general tags when available. This works for viewers with access to the message.
+  Post Info loses the association after restart or when the in-memory history
+  drops the entry. Deleted or inaccessible posts are reported as unavailable.
 - Search, progress, errors and confirmations use ephemeral responses.
   Delivery can proceed after a transient progress edit failure. An expired
   interaction or missing required confirmation stops delivery. Successful

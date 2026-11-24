@@ -21,10 +21,114 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from core.models import Tag
+    from core.models.media_content import PostDetails
 
 logger = logging.getLogger(__name__)
 MAX_EMBED_SIZE = 6000
 _MAX_TAG_PAGE = 750
+_POST_RATINGS = {"s": "Safe", "q": "Questionable", "e": "Explicit"}
+_UNAVAILABLE = "Unavailable"
+_TAG_PREVIEW_LIMIT = 15
+_TAG_LENGTH = 72
+_GENERAL_TAG_PREVIEW_LIMIT = 7
+_SOURCE_PREVIEW_LIMIT = 3
+
+
+def post_info_embed(post: PostDetails, url: str | None) -> discord.Embed:
+    """Render validated post metadata with the canonical post page as its link."""
+    dimensions = (
+        f"{post.width} × {post.height}"
+        if post.width is not None and post.height is not None
+        else _UNAVAILABLE
+    )
+    fields = (
+        ("Rating", _POST_RATINGS[post.rating]),
+        ("Artists", _post_tags(post.artists, limit=_TAG_PREVIEW_LIMIT)),
+        (
+            "Format",
+            post.extension.upper() if post.extension is not None else _UNAVAILABLE,
+        ),
+        ("Resolution", dimensions),
+        ("Size", _post_number(post.size, suffix=" bytes")),
+        (
+            "Published",
+            discord.utils.format_dt(post.created_at, "D")
+            if post.created_at is not None
+            else _UNAVAILABLE,
+        ),
+        ("Score", _post_number(post.score)),
+        ("Favorites", _post_number(post.favorites)),
+        ("Comments", _post_number(post.comments)),
+    )
+    embed = discord.Embed(title=f"Post #{post.content_id}", url=url)
+    for name, value in fields:
+        _ = embed.add_field(name=name, value=value)
+    if post.duration is not None:
+        _ = embed.add_field(name="Duration", value=f"{post.duration:.2f} s")
+    if post.uploader_name is not None and (uploader := _post_label(post.uploader_name)):
+        _ = embed.add_field(name="Uploaded by", value=f"`{uploader}`")
+    if post.up_score is not None or post.down_score is not None:
+        downvotes = abs(post.down_score) if post.down_score is not None else None
+        _ = embed.add_field(
+            name="Votes",
+            value=f"↑ {_post_number(post.up_score)} · ↓ {_post_number(downvotes)}",
+        )
+    _add_post_sources_and_tags(embed, post)
+    return embed
+
+
+def _add_post_sources_and_tags(embed: discord.Embed, post: PostDetails) -> None:
+    if post.source_sites is not None and post.source_sites:
+        sites = ", ".join(
+            f"`{site}`" for site in post.source_sites[:_SOURCE_PREVIEW_LIMIT]
+        )
+        if len(post.source_sites) > _SOURCE_PREVIEW_LIMIT:
+            sites += ", …"
+        _ = embed.add_field(name="Source sites", value=sites, inline=False)
+    for name, tags, limit, inline in (
+        ("Characters", post.characters, _TAG_PREVIEW_LIMIT, True),
+        ("Series", post.series, _TAG_PREVIEW_LIMIT, True),
+        ("Species", post.species, _TAG_PREVIEW_LIMIT, True),
+        ("General tags", post.general_tags, _GENERAL_TAG_PREVIEW_LIMIT, False),
+    ):
+        if tags is not None and tags:
+            _ = embed.add_field(
+                name=name, value=_post_tags(tags, limit=limit), inline=inline
+            )
+
+
+def _post_number(value: int | None, *, suffix: str = "") -> str:
+    return f"{value:,}{suffix}" if value is not None else _UNAVAILABLE
+
+
+def _post_label(text: str) -> str:
+    # Keep tag punctuation that is safe inside a Discord inline code span.
+    return "".join(
+        char if char.isalnum() or char in " _-.()+&'!%=~" else " "
+        for char in text[:_TAG_LENGTH]
+    ).strip()
+
+
+def _post_tags(tags: Sequence[str] | None, *, limit: int) -> str:
+    if tags is None:
+        return _UNAVAILABLE
+    names: list[str] = []
+    omitted = len(tags) > limit
+    remaining = 1024 - len(", …")  # Reserve room for the omission marker.
+    for tag in tags[:limit]:
+        name = _post_label(tag)
+        if not name:
+            continue
+        span = f"`{name}`"
+        units = len(span.encode("utf-16-le")) // 2
+        if units > remaining:
+            omitted = True
+            break
+        names.append(span)
+        remaining -= units + len(", ")
+    if omitted:
+        names.append("…")
+    return ", ".join(names) or _UNAVAILABLE
 
 
 class ActionButton(discord.ui.Button["TagSearchView"]):
