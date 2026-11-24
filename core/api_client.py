@@ -20,9 +20,10 @@ import aiohttp
 from aiolimiter import AsyncLimiter
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from core.diagnostics import log_operation_error
 from core.exceptions import APIError, EnvVarError, MediaError, MediaFailure
 from core.models import Tag
-from core.models.media_content import is_media_url, parse_posts
+from core.models.media_content import PostDetails, is_media_url, parse_posts
 from utils.media.errors import PreparationFailure
 
 if TYPE_CHECKING:
@@ -212,7 +213,6 @@ class MediaAPIClient:
             maxsize=config.max_requests
         )
         self.limiter: AsyncLimiter = AsyncLimiter(1, 3)
-        self._closed: bool = False
         self._close_task: asyncio.Task[None] | None = None
         self.session: aiohttp.ClientSession = aiohttp.ClientSession(
             headers={"User-Agent": config.user_agent},
@@ -252,49 +252,50 @@ class MediaAPIClient:
         return f"https://{host}/posts/{content_id}"
 
     async def _worker(self) -> None:
-        """Process requests from the queue indefinitely.
-
-        This method runs a worker loop that handles queued requests while respecting
-        rate limits and concurrency constraints.
-        """
+        """Own dequeued requests and settle their futures on every exit."""
         while True:
-            request: _QueueRequest | None = None
+            request = await self.queue.get()
             try:
-                request = await self.queue.get()
-                await self._execute_request(request)
+                if request.future.done():
+                    continue
+                await self._wait_for_rate_slot(request.future)
+                if not request.future.done():
+                    await self._process_request(request)
             except asyncio.CancelledError:
-                self._handle_worker_cancellation(request)
+                _ = request.future.cancel()
                 raise
             # The worker supervisor must settle the future even for unexpected failures.
             except Exception as error:  # noqa: BLE001  # pylint: disable=broad-exception-caught
                 self._handle_worker_error(request, error)
             finally:
-                if request is not None:
-                    self.queue.task_done()
+                self.queue.task_done()
 
-    async def _execute_request(self, request: _QueueRequest) -> None:
-        """Process a queued request while respecting worker and rate limits."""
-        async with self.limiter:
-            if request.future.done():
-                return
-            await self._process_request(request)
-
-    def _handle_worker_cancellation(self, request: _QueueRequest | None) -> None:
-        """Clean up a request when the worker is cancelled."""
-        if request is None:
-            return
-        logger.debug("Media API worker cancelled during a request.")
-        if not request.future.done():
-            _ = request.future.cancel()
+    async def _wait_for_rate_slot(self, future: asyncio.Future[ResponseData]) -> None:
+        """Stop waiting for capacity when the caller or the worker is cancelled."""
+        slot = asyncio.create_task(self.limiter.acquire())
+        try:
+            _ = await asyncio.wait((slot, future), return_when=asyncio.FIRST_COMPLETED)
+            if slot.done():
+                slot.result()
+        finally:
+            _ = slot.cancel()
+            _ = await asyncio.gather(slot, return_exceptions=True)
 
     def _handle_worker_error(
         self,
-        request: _QueueRequest | None,
+        request: _QueueRequest,
         error: Exception,
     ) -> None:
         """Log worker errors and propagate them to the waiting future."""
-        logger.error("Media API worker request failed (%s).", type(error).__name__)
-        if request is not None and not request.future.done():
+        log_operation_error(
+            logger,
+            "Media API worker",
+            error,
+            unexpected=not isinstance(
+                error, (APIError, MediaError, aiohttp.ClientError, OSError)
+            ),
+        )
+        if not request.future.done():
             request.future.set_exception(error)
 
     async def _process_request(self, request: _QueueRequest) -> None:
@@ -304,17 +305,16 @@ class MediaAPIClient:
         async with self.session.get(
             url=request.url, params=request.params, headers=headers
         ) as response:
-            if response.status in (
-                HTTPStatus.TOO_MANY_REQUESTS,
-                HTTPStatus.SERVICE_UNAVAILABLE,
-            ):
-                if not future.done():
-                    future.set_exception(APIError("API rate limit exceeded"))
-                return
+            if response.status == HTTPStatus.TOO_MANY_REQUESTS:
+                msg = "Media API rate limit exceeded (HTTP 429)"
+                raise APIError(msg, status=response.status)
+            if response.status == HTTPStatus.SERVICE_UNAVAILABLE:
+                msg = "Media API temporarily unavailable (HTTP 503)"
+                raise APIError(msg, status=response.status)
             response.raise_for_status()
             if not HTTPStatus.OK <= response.status < HTTPStatus.MULTIPLE_CHOICES:
                 msg = f"Unexpected media API status: HTTP {response.status}"
-                raise APIError(msg)
+                raise APIError(msg, status=response.status)
 
             content_type: str = response.headers.get("Content-Type", "")
             body = await self._read_body(response, request)
@@ -417,6 +417,35 @@ class MediaAPIClient:
             msg = "Invalid media tags response"
             raise APIError(msg) from None
 
+    async def get_post_details(self, post_id: int) -> PostDetails | None:
+        """Look up current metadata for one known post using the shared API queue.
+
+        :param post_id: The expected source post ID.
+        :return: Validated metadata, or None if removed or inaccessible.
+        :raises APIError: If the response is invalid or the service is unavailable.
+        """
+        try:
+            data = await self._enqueue_request(
+                f"posts/{post_id}.json", {"mode": "extended"}
+            )
+        except aiohttp.ClientResponseError as error:
+            if error.status in (
+                HTTPStatus.FORBIDDEN,
+                HTTPStatus.NOT_FOUND,
+                HTTPStatus.GONE,
+            ):
+                return None
+            raise
+        try:
+            post = PostDetails.model_validate(data)
+        except ValidationError:
+            msg = "Invalid media post details response"
+            raise APIError(msg) from None
+        if post.content_id != post_id:
+            msg = "Unexpected post ID in media API response"
+            raise APIError(msg)
+        return None if post.deleted is True else post
+
     async def download_file(self, url: str) -> bytes:
         """Download the binary data of a media original.
 
@@ -458,7 +487,7 @@ class MediaAPIClient:
         self, url: str, params: Mapping[str, str | int], *, authenticated: bool
     ) -> ResponseData:
         """Bound queued work and apply a deadline covering queueing and network I/O."""
-        if self._closed:
+        if self._close_task is not None:
             msg = "API client is closed"
             raise APIError(msg)
         future = asyncio.Future[ResponseData]()
@@ -473,7 +502,6 @@ class MediaAPIClient:
     async def close(self) -> None:
         """Stop accepting requests and finish cleanup even if a caller is cancelled."""
         if self._close_task is None:
-            self._closed = True
             self._close_task = asyncio.create_task(self._close_resources())
         await asyncio.shield(self._close_task)
 

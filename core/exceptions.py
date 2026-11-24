@@ -75,7 +75,12 @@ class EnvVarError(Exception):
 
 
 class APIError(Exception):
-    """Exception raised for errors in API."""
+    """Report an API failure with an optional numeric HTTP status."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        """Preserve the status without attaching the request or response body."""
+        self.status: int | None = status
+        super().__init__(message)
 
 
 class BotNotInitializedError(RuntimeError):

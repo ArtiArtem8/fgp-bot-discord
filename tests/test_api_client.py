@@ -5,6 +5,7 @@ import json
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
@@ -12,6 +13,7 @@ from aiolimiter import AsyncLimiter
 
 from core.api_client import APIConfig, ContentParams, MediaAPIClient
 from core.exceptions import APIError, EnvVarError, MediaError
+from core.models import MediaContent
 from core.models.enums import Category, DateRange, FileType, Rating, SortOrder
 from tests.doubles import double
 
@@ -119,6 +121,95 @@ async def client_fixture(
         await api.close()
 
 
+async def test_show_post_uses_one_authenticated_extended_request(
+    *, client: tuple[MediaAPIClient, Transport]
+) -> None:
+    """Parse the modern show object even when the original URL is unavailable."""
+    api, transport = client
+    transport.body = b"""{
+        "id": 42, "rating": "s", "created_at": "2026-10-01T12:15:17.000+00:00",
+        "uploader_name": "neutral_uploader",
+        "files": {
+            "meta": {"size": 1500, "ext": "webm", "duration": 3.953},
+            "original": {"width": 32, "height": 18, "url": null}
+        },
+        "stats": {"score": {"up": 8, "down": -3, "total": 5}, "fav_count": 0,
+                  "comment_count": 2},
+        "tags": {"artist": ["neutral_artist"], "character": ["sample_character"],
+                 "copyright": ["sample_series"], "species": ["sample_species"],
+                 "general": ["sample_tag"]},
+        "sources": ["https://art.example.invalid/work?token=synthetic",
+                    "http://ART.example.invalid/another", "file:///unavailable",
+                    "https://credential@hidden.example.invalid/",
+                    "https://[broken",
+                    "https://other.example.invalid/work"],
+        "flags": {"deleted": false}
+    }"""
+    post = await api.get_post_details(42)
+    assert post is not None
+    assert (post.content_id, post.rating, post.artists) == (
+        42,
+        "s",
+        ("neutral_artist",),
+    )
+    assert (post.width, post.height, post.size, post.extension) == (
+        32,
+        18,
+        1500,
+        "webm",
+    )
+    assert post.duration == pytest.approx(3.953)
+    assert (post.score, post.favorites, post.comments) == (5, 0, 2)
+    assert (post.up_score, post.down_score) == (8, -3)
+    assert post.uploader_name == "neutral_uploader"
+    assert post.characters == ("sample_character",)
+    assert post.series == ("sample_series",)
+    assert post.species == ("sample_species",)
+    assert post.general_tags == ("sample_tag",)
+    assert post.source_sites == ("art.example.invalid", "other.example.invalid")
+    assert post.created_at is not None
+    assert post.created_at.isoformat() == "2026-10-01T12:15:17+00:00"
+    (request,) = transport.requests
+    assert request.url == "https://api.example.invalid/posts/42.json"
+    assert request.params == {"mode": "extended"}
+    assert request.headers["Authorization"].startswith("Basic ")
+
+
+@pytest.mark.parametrize("status", [403, 404, 410, 200])
+async def test_show_post_honors_unavailability(
+    *, client: tuple[MediaAPIClient, Transport], status: int
+) -> None:
+    """Respect refusal, absence and explicit deleted metadata."""
+    api, transport = client
+    transport.status = status
+    transport.body = b'{"id":42,"rating":"s","flags":{"deleted":true}}'
+    assert await api.get_post_details(42) is None
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"post":{"id":42,"rating":"s"}}',
+        b'{"id":true,"rating":"s"}',
+        b'{"id":42,"rating":"invalid","token":"synthetic-response-key"}',
+        b'{"id":42,"rating":"s","stats":{"fav_count":false}}',
+        b'{"id":42,"rating":"s","files":{"meta":{"duration":true}}}',
+        b'{"id":42,"rating":"s","created_at":1849912800}',
+        b'{"id":41,"rating":"s"}',
+    ],
+)
+async def test_show_post_rejects_incompatible_payload(
+    *, client: tuple[MediaAPIClient, Transport], body: bytes
+) -> None:
+    """Reject the legacy envelope, mismatched identity and invalid field types."""
+    api, transport = client
+    transport.body = body
+    with pytest.raises(APIError, match="post"):
+        _ = await api.get_post_details(42)
+    assert len(transport.requests) == 1
+
+
 async def test_content_tags_and_download(
     *, client: tuple[MediaAPIClient, Transport]
 ) -> None:
@@ -212,7 +303,7 @@ async def test_media_url_policy(
 
 @pytest.mark.parametrize(
     ("status", "message"),
-    [(429, "rate limit"), (503, "rate limit"), (304, "HTTP 304")],
+    [(429, "rate limit"), (503, "temporarily unavailable"), (304, "HTTP 304")],
 )
 async def test_http_rejection_settles_waiter(
     *, client: tuple[MediaAPIClient, Transport], status: int, message: str
@@ -275,6 +366,79 @@ async def test_response_limit(
         else:
             with pytest.raises(APIError, match="size limit"):
                 _ = await api.get_content()
+    finally:
+        await api.close()
+
+
+async def test_cancelled_queued_request_does_not_consume_a_rate_slot(
+    *, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A caller that leaves the queue consumes neither HTTP nor rate capacity."""
+    api = MediaAPIClient(
+        APIConfig("name", "key", "tests", "https://api.example.invalid", max_workers=1)
+    )
+    transport = Transport(wait_for_release=True)
+    monkeypatch.setattr(api.session, "get", transport.get)
+    acquire = AsyncMock()
+    api.limiter = double(AsyncLimiter, acquire=acquire)
+    queued = asyncio.Event()
+
+    async def submit() -> list[MediaContent]:
+        queued.set()
+        return await api.get_content()
+
+    try:
+        async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(api.get_content())
+            _ = await transport.entered.wait()
+            waiting = tasks.create_task(submit())
+            _ = await queued.wait()
+            _ = waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                _ = await waiting
+            transport.release.set()
+            assert await first == []
+            assert await api.get_content() == []
+        assert len(transport.requests) == 2
+        assert acquire.await_count == 2
+    finally:
+        await api.close()
+
+
+async def test_cancelled_rate_wait_does_not_hold_the_worker(
+    *, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancel a dequeued request while the limiter has no capacity."""
+    api = MediaAPIClient(
+        APIConfig("name", "key", "tests", "https://api.example.invalid", max_workers=1)
+    )
+    transport = Transport()
+    monkeypatch.setattr(api.session, "get", transport.get)
+    waiting_for_slot = asyncio.Event()
+    release_slot = asyncio.Event()
+    grants = 0
+
+    async def acquire() -> None:
+        nonlocal grants
+        waiting_for_slot.set()
+        _ = await release_slot.wait()
+        grants += 1
+
+    api.limiter = double(AsyncLimiter, acquire=acquire)
+    try:
+        async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+            request = tasks.create_task(api.get_content())
+            _ = await waiting_for_slot.wait()
+            _ = request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                _ = await request
+            await api.queue.join()
+            assert grants == 0
+            assert not transport.requests
+            release_slot.set()
+            assert await api.get_content() == []
+            assert grants == 1
+            assert len(transport.requests) == 1
     finally:
         await api.close()
 
