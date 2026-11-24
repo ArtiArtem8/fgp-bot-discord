@@ -8,8 +8,8 @@ import pytest
 
 import core.api_compressor as compressor_module
 from core.api_compressor import ApiCompressor, CompressorConfig
-from utils import compress_utils as encoding
-from utils.compress_utils import VideoEncoding
+from utils.media import VideoEncoding
+from utils.media import compression as encoding
 from utils.media.errors import PreparationError, PreparationFailure
 
 

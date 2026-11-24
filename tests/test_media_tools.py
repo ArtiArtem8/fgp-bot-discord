@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from utils import compress_utils as media
+from utils import media
 from utils.async_file_utils import (
     file_exists,
     get_count_of_files,
@@ -21,9 +21,13 @@ from utils.async_file_utils import (
     write_to_file,
     write_to_file_exclusive,
 )
+from utils.media import files, gif, process
 from utils.media import limits as media_limits
+from utils.media import probe as probe_tools
+from utils.media import video as video_encoding
 from utils.media.errors import PreparationError
 from utils.media.probe import parse_video_source
+from utils.media.video import allocate_bitrates
 
 _PROBE_DURATION = b'{"format":{"duration":"10"}}'
 
@@ -105,7 +109,8 @@ async def test_invalid_video_duration(
         }
         return json.dumps(probe).encode()
 
-    monkeypatch.setattr(media, "run_media_command", run)
+    monkeypatch.setattr(probe_tools, "run_media_command", run)
+    monkeypatch.setattr(video_encoding, "run_media_command", run)
     with pytest.raises(ValueError, match="duration"):
         _ = await media.compress_video(Path("source.mp4"), 100)
 
@@ -152,7 +157,8 @@ async def test_video_passes_and_codec_compatibility(
             _ = await asyncio.to_thread(Path(command[-1]).write_bytes, b"encoded")
         return b""
 
-    monkeypatch.setattr(media, "run_media_command", run)
+    monkeypatch.setattr(probe_tools, "run_media_command", run)
+    monkeypatch.setattr(video_encoding, "run_media_command", run)
     output = await media.compress_video(
         tmp_path / "video.mp4",
         100_000,
@@ -185,7 +191,8 @@ async def test_video_failure_cleans_output(
         msg = "encoder failed"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(media, "run_media_command", run)
+    monkeypatch.setattr(probe_tools, "run_media_command", run)
+    monkeypatch.setattr(video_encoding, "run_media_command", run)
     with pytest.raises(RuntimeError, match="encoder failed"):
         _ = await media.compress_video(tmp_path / "video.mp4", 100_000)
     assert not await asyncio.to_thread(lambda: list(tmp_path.iterdir()))
@@ -212,7 +219,8 @@ async def test_video_retry_keeps_best_valid_output(
             _ = await asyncio.to_thread(Path(command[-1]).write_bytes, b"0" * size)
         return b""
 
-    monkeypatch.setattr(media, "run_media_command", run)
+    monkeypatch.setattr(probe_tools, "run_media_command", run)
+    monkeypatch.setattr(video_encoding, "run_media_command", run)
     output = await media.compress_video(tmp_path / "source.mp4", 10_000)
     assert output.stat().st_size == min(13_000, retry_size or 13_000)
     assert len(rates) == 2
@@ -242,7 +250,8 @@ async def test_video_retry_interruption_owns_first_result(
             await asyncio.Future[None]()
         return b""
 
-    monkeypatch.setattr(media, "run_media_command", run)
+    monkeypatch.setattr(probe_tools, "run_media_command", run)
+    monkeypatch.setattr(video_encoding, "run_media_command", run)
     if stop == "deadline":
         monkeypatch.setattr(media_limits, "ENCODING_DEADLINE", 0.7)
     task = asyncio.create_task(media.compress_video(tmp_path / "source.mp4", 10_000))
@@ -280,8 +289,8 @@ async def test_direct_gif_has_budget_and_keeps_valid_profile(
         _ = await asyncio.to_thread(Path(command[-1]).write_bytes, content)
         return b""
 
-    monkeypatch.setattr(media, "run_media_command", run)
-    result = await media.compress_gif(tmp_path / "source.gif", 1)
+    monkeypatch.setattr(gif, "run_media_command", run)
+    result = await gif.compress_gif(tmp_path / "source.gif", 1)
     assert result.read_bytes() == b"best"
     assert await asyncio.to_thread(lambda: list(tmp_path.iterdir())) == [result]
 
@@ -298,10 +307,31 @@ async def test_direct_gif_timeout_clears_reservation(
         return b""
 
     monkeypatch.setattr(media_limits, "ENCODING_DEADLINE", 0.1)
-    monkeypatch.setattr(media, "run_media_command", run)
+    monkeypatch.setattr(gif, "run_media_command", run)
     with pytest.raises(TimeoutError):
-        _ = await media.compress_gif(tmp_path / "source.gif", 100)
+        _ = await gif.compress_gif(tmp_path / "source.gif", 100)
     assert not await asyncio.to_thread(lambda: list(tmp_path.iterdir()))
+
+
+async def test_gif_profile_timeout_can_fall_back_to_a_fitting_encode(
+    *, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A per-profile timeout leaves the remaining profiles available."""
+    source = tmp_path / "source.gif"
+    _ = source.write_bytes(b"original")
+
+    async def run(command: list[str]) -> bytes:
+        output = Path(command[-1])
+        if output.name == "profile-0.gif":
+            msg = "optional profile timed out"
+            raise TimeoutError(msg)
+        content = b"oversized" if output.name == "lossless.gif" else b"fits"
+        _ = await asyncio.to_thread(output.write_bytes, content)
+        return b""
+
+    monkeypatch.setattr(gif, "run_media_command", run)
+    result = await media.encode_delivery_candidate(source, 4)
+    assert result.read_bytes() == b"fits"
 
 
 @pytest.mark.parametrize("fits", [True, False])
@@ -324,7 +354,7 @@ async def test_gif_never_removes_unrelated_temp_file(
         )
         return b""
 
-    monkeypatch.setattr(media, "run_media_command", run)
+    monkeypatch.setattr(gif, "run_media_command", run)
     output = await media.compress_image(tmp_path / "source.gif", 2)
     assert output.read_bytes() == (b"ok" if fits else b"oversize")
     assert keep.read_bytes() == b"keep"
@@ -347,7 +377,7 @@ async def test_gif_profiles_are_bounded_without_assuming_monotonic_sizes(
         _ = await asyncio.to_thread(Path(command[-1]).write_bytes, b"x" * next(sizes))
         return b""
 
-    monkeypatch.setattr(media, "run_media_command", run)
+    monkeypatch.setattr(gif, "run_media_command", run)
     output = await media.compress_image(tmp_path / "source.gif", target)
     assert output.stat().st_size == expected_size
     assert 1 < len(calls) <= 7
@@ -374,9 +404,9 @@ async def test_cancelled_output_reservation_is_cleaned(
         assert release.wait(3)
         return output
 
-    monkeypatch.setattr(media, "_reserve_output", delayed_reservation)
+    monkeypatch.setattr(files, "_reserve_output", delayed_reservation)
     async with asyncio.timeout(3):
-        task = asyncio.create_task(media.compress_png(tmp_path / "image.png", 100))
+        task = asyncio.create_task(media.compress_image(tmp_path / "image.png", 100))
         try:
             _ = await entered.wait()
             _ = task.cancel()
@@ -390,10 +420,12 @@ async def test_cancelled_output_reservation_is_cleaned(
 async def test_media_command_success_and_failure() -> None:
     """Exercise actual subprocess execution without requiring FFmpeg."""
     assert (
-        await media.run_media_command([sys.executable, "-c", "print('ok')"])
+        await process.run_media_command([sys.executable, "-c", "print('ok')"])
     ).strip() == b"ok"
     with pytest.raises(RuntimeError, match="failed"):
-        _ = await media.run_media_command([sys.executable, "-c", "raise SystemExit(1)"])
+        _ = await process.run_media_command(
+            [sys.executable, "-c", "raise SystemExit(1)"]
+        )
 
 
 async def test_media_command_timeout_reaps_child() -> None:
@@ -403,7 +435,7 @@ async def test_media_command_timeout_reaps_child() -> None:
         str(Path(sys.base_prefix) / "python.exe") if os.name == "nt" else sys.executable
     )
     with pytest.raises(TimeoutError):
-        _ = await media.run_media_command(
+        _ = await process.run_media_command(
             [executable, "-c", "import time; time.sleep(10)"], 0.1
         )
 
@@ -413,7 +445,7 @@ async def test_media_command_timeout_reaps_child() -> None:
 )
 def test_bitrates_preserve_budget(*, size: int, duration: float) -> None:
     """Allocated streams exactly consume the available bit budget."""
-    video, audio = media.allocate_bitrates(size, duration)
+    video, audio = allocate_bitrates(size, duration)
     assert video > 0
     assert audio > 0
     assert video + audio == pytest.approx(size * 8 / duration)
@@ -421,12 +453,12 @@ def test_bitrates_preserve_budget(*, size: int, duration: float) -> None:
 
 def test_audio_budget_favors_video_and_honors_the_source_bitrate() -> None:
     """No bits are reserved for missing audio or added above its observed bitrate."""
-    assert media.allocate_bitrates(25_000, 1, has_audio=False) == (200_000, 0)
-    assert media.allocate_bitrates(25_000, 1, source_audio_bps=16_000) == (
+    assert allocate_bitrates(25_000, 1, has_audio=False) == (200_000, 0)
+    assert allocate_bitrates(25_000, 1, source_audio_bps=16_000) == (
         184_000,
         16_000,
     )
-    assert media.allocate_bitrates(25_000, 1) == (170_000, 30_000)
+    assert allocate_bitrates(25_000, 1) == (170_000, 30_000)
 
 
 async def test_async_file_operations(*, tmp_path: Path) -> None:

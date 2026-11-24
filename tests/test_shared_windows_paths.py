@@ -11,7 +11,7 @@ from config import parse_windows_drives
 from core.models import FileRecord
 from core.repositories import FileRepository
 from core.repositories.media_paths import MediaPaths
-from utils.compress_utils import compress_image
+from utils.media import compress_image
 
 
 def test_native_paths_are_unchanged() -> None:

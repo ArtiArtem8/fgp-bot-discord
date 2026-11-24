@@ -1,5 +1,6 @@
 """Encode bounded sets of JPEG and PNG candidates in memory."""
 
+import asyncio
 import struct
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -8,9 +9,21 @@ from pathlib import Path
 from shutil import copyfileobj
 from typing import cast
 
-from PIL import Image, ImageChops, ImageOps, PngImagePlugin
+from PIL import (
+    Image,
+    ImageChops,
+    ImageOps,
+    PngImagePlugin,
+    UnidentifiedImageError,
+    features,
+)
 
 from utils.media.errors import PreparationError, PreparationFailure
+from utils.media.files import discard_output, reserve_output_async
+from utils.media.limits import media_work_slot
+from utils.task_utils import finish_owned_task
+
+MAX_IMAGE_PIXELS = 40_000_000
 
 _SCALES = (1.0, 0.8, 0.64, 0.45, 0.25)
 _PNG_GRAYSCALE = frozenset({"1", "L", "I", "I;16", "I;16B", "LA"})
@@ -330,3 +343,32 @@ def _pillow_reduces_png_precision(header: bytes) -> bool:
         and header[_PNG_SAMPLE_DEPTH_INDEX] == _PNG_HIGH_DEPTH
         and header[_PNG_COLOR_TYPE_INDEX] in _PNG_MULTICHANNEL_TYPES
     )
+
+
+def _compress_pillow(input_path: Path, output: Path, target_size: int) -> None:
+    """Own Pillow images and all blocking conversion work within one worker."""
+    try:
+        compress_pillow(input_path, output, target_size, MAX_IMAGE_PIXELS)
+    except UnidentifiedImageError as error:
+        raise PreparationError(PreparationFailure.INVALID_MEDIA) from error
+    except Image.DecompressionBombError as error:
+        raise PreparationError(PreparationFailure.IMAGE_PIXEL_LIMIT) from error
+
+
+async def compress_static_image(
+    input_path: Path, target_size: int, *, output_dir: Path | None = None
+) -> Path:
+    """Encode with Pillow and wait for its worker before cleaning up on failure."""
+    async with media_work_slot():
+        if input_path.suffix.lower() == ".webp" and features.check("webp") is not True:
+            raise PreparationError(PreparationFailure.ENCODER_UNAVAILABLE)
+        output = await reserve_output_async(input_path, input_path.suffix, output_dir)
+        worker = asyncio.create_task(
+            asyncio.to_thread(_compress_pillow, input_path, output, target_size)
+        )
+        try:
+            await finish_owned_task(worker)
+        except BaseException:
+            await discard_output(output)
+            raise
+        return output

@@ -13,7 +13,8 @@ from core.repositories import FileRepository
 from core.services import file_manager as manager_module
 from core.services.file_manager import FileManager
 from tests.doubles import double
-from utils import compress_utils as media
+from utils import media
+from utils.media import compression, files, gif, image, process
 
 
 async def cancel_and_checkpoint[T](task: asyncio.Task[T]) -> None:
@@ -52,7 +53,7 @@ async def test_repeated_cancellation_waits_for_image_worker(
         write_after_release(output)
 
     monkeypatch.setattr(
-        media,
+        files if stage == "reservation" else image,
         "_reserve_output" if stage == "reservation" else "_compress_pillow",
         reserve if stage == "reservation" else encode,
     )
@@ -102,7 +103,9 @@ async def test_repeated_cancellation_waits_for_conversion_move(
 
     monkeypatch.setattr(Path, "replace", blocked_move)
     monkeypatch.setattr(manager_module, "CONVERTED_DIR", tmp_path / "converted")
-    monkeypatch.setattr(media, "compress_image", AsyncMock(return_value=intermediate))
+    monkeypatch.setattr(
+        compression, "compress_image", AsyncMock(return_value=intermediate)
+    )
     task = asyncio.create_task(FileManager(database).compress_file(sample_file_record))
     try:
         async with asyncio.timeout(5):
@@ -133,16 +136,16 @@ async def test_repeated_cancellation_waits_for_process_reaping(
         _ = await release.wait()
         return b"", b""
 
-    process = double(
+    child = double(
         Process,
         returncode=None,
         communicate=communicate,
         kill=MagicMock(side_effect=killed.set),
     )
     monkeypatch.setattr(
-        asyncio, "create_subprocess_exec", AsyncMock(return_value=process)
+        asyncio, "create_subprocess_exec", AsyncMock(return_value=child)
     )
-    task = asyncio.create_task(media.run_media_command(["encoder"]))
+    task = asyncio.create_task(process.run_media_command(["encoder"]))
     try:
         async with asyncio.timeout(5):
             _ = await entered.wait()
@@ -176,7 +179,7 @@ async def test_cancel_during_native_process_startup(
         return double(Process, returncode=None, communicate=communicate, kill=kill)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
-    task = asyncio.create_task(media.run_media_command(["encoder"]))
+    task = asyncio.create_task(process.run_media_command(["encoder"]))
     try:
         async with asyncio.timeout(5):
             _ = await starting.wait()
@@ -229,7 +232,7 @@ async def test_cancel_gif_publication_or_cleanup(
         _ = await asyncio.to_thread(Path(args[-1]).write_bytes, b"valid")
         return b""
 
-    monkeypatch.setattr(media, "run_media_command", command)
+    monkeypatch.setattr(gif, "run_media_command", command)
     if stage == "publish":
         monkeypatch.setattr(Path, "replace", replace_candidate)
     else:

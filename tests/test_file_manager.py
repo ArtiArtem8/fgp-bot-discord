@@ -28,8 +28,8 @@ from core.services.file_manager import FileManager
 from main import FGPBot
 from tests.doubles import InteractionHarness, double
 from tests.test_cogs import invoke
-from utils import compress_utils as media_encoder
 from utils import remove_file, touch_file_exclusive
+from utils.media import compression as media_encoder
 from utils.media.errors import PreparationError
 
 

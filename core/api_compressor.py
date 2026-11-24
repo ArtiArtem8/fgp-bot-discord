@@ -10,7 +10,7 @@ from pathlib import Path
 from config import MAX_FILE_SIZE, TEMP_DIR
 from utils import get_file_size
 from utils.async_file_utils import write_to_file_exclusive
-from utils.compress_utils import encode_delivery_candidate
+from utils.media import encode_delivery_candidate
 from utils.media.errors import PreparationError, PreparationFailure
 from utils.media.formats import attachment_name
 from utils.task_utils import finish_owned_task

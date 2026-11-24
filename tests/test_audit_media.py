@@ -1,7 +1,9 @@
 """Regressions for real media semantics identified by the source audit."""
 
 import asyncio
+import gc
 import struct
+import weakref
 import zlib
 from io import BytesIO
 from pathlib import Path
@@ -11,16 +13,18 @@ import pytest
 from PIL import GifImagePlugin, Image, ImageCms, ImageDraw, ImageOps, PngImagePlugin
 
 from tests.media_fixtures import rotation_command, textured_picture
-from utils import compress_utils
-from utils.compress_utils import (
+from utils.media import (
     VideoEncoding,
     compress_image,
     compress_video,
     encode_delivery_candidate,
-    run_media_command,
+    gif,
+    probe,
 )
+from utils.media import image as image_encoding
 from utils.media import limits as media_limits
 from utils.media.errors import PreparationError, PreparationFailure
+from utils.media.process import run_media_command
 
 
 @pytest.mark.parametrize("mode", ["lossless", "oversized", "animated"])
@@ -574,33 +578,65 @@ async def test_encoder_capacity_is_shared(*, monkeypatch: pytest.MonkeyPatch) ->
     active = 0
     peak = 0
     entered = asyncio.Event()
+    third_entered = asyncio.Event()
     release = asyncio.Event()
 
-    async def encode(
-        source: Path, _target: int, *, output_dir: Path | None = None
+    async def reserve_output(
+        source: Path, _suffix: str, output_dir: Path | None = None
     ) -> Path:
         assert output_dir is None
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
-        if active == 2:
+        if source.name == "c.jpg":
+            third_entered.set()
+        elif active == 2:
             entered.set()
         try:
             _ = await release.wait()
-            return source
+            raise PreparationError(PreparationFailure.ENCODER_UNAVAILABLE)
         finally:
             active -= 1
 
-    monkeypatch.setattr(compress_utils, "compress_jpeg", encode)
+    async def encode(source: Path) -> None:
+        with pytest.raises(PreparationError, match="encoder_unavailable"):
+            _ = await compress_image(source, 1)
+
+    monkeypatch.setattr(image_encoding, "reserve_output_async", reserve_output)
+    monkeypatch.setattr(gif, "reserve_output_async", reserve_output)
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-        first = tasks.create_task(compress_image(Path("a.jpg"), 1))
-        _ = tasks.create_task(compress_image(Path("b.jpg"), 1))
+        first = tasks.create_task(encode(Path("a.jpg")))
+        _ = tasks.create_task(encode(Path("b.gif")))
         _ = await entered.wait()
-        _ = tasks.create_task(compress_image(Path("c.jpg"), 1))
+        _ = tasks.create_task(encode(Path("c.jpg")))
         _ = first.cancel()
+        _ = await third_entered.wait()
         release.set()
+    assert first.cancelled()
     assert peak == 2
     assert active == 0
+
+
+def test_encoder_capacity_does_not_retain_closed_loop() -> None:
+    """A queued encoder leaves no cached semaphore holding a closed event loop."""
+
+    async def use_encoder_slots() -> weakref.ReferenceType[asyncio.AbstractEventLoop]:
+        loop = asyncio.get_running_loop()
+        release = asyncio.Event()
+
+        async def occupy_slot() -> None:
+            async with media_limits.media_work_slot():
+                _ = await release.wait()
+
+        async with asyncio.TaskGroup() as tasks:
+            for _index in range(media_limits.ENCODER_CONCURRENCY + 1):
+                _ = tasks.create_task(occupy_slot())
+            _ = loop.call_soon(release.set)
+        return weakref.ref(loop)
+
+    closed_loop = asyncio.run(use_encoder_slots())
+    _ = gc.collect()
+    assert closed_loop() is None
 
 
 @pytest.mark.parametrize("suffix", [".gif", ".mp4"])
@@ -623,7 +659,9 @@ async def test_total_budget_cleans_output(
         return b""
 
     monkeypatch.setattr(media_limits, "ENCODING_DEADLINE", 0.1)
-    monkeypatch.setattr(compress_utils, "run_media_command", blocked_command)
+    monkeypatch.setattr(
+        gif if suffix == ".gif" else probe, "run_media_command", blocked_command
+    )
     conversion = (
         compress_image(source, 1) if suffix == ".gif" else compress_video(source, 1)
     )
@@ -640,7 +678,7 @@ async def test_image_pixel_limit(
     source = tmp_path / "large.png"
     with Image.new("RGB", (16, 16)) as image:
         image.save(source)
-    monkeypatch.setattr(compress_utils, "MAX_IMAGE_PIXELS", 100)
+    monkeypatch.setattr(image_encoding, "MAX_IMAGE_PIXELS", 100)
     with pytest.raises(ValueError, match="pixel count"):
         _ = await compress_image(source, 1000)
     assert await asyncio.to_thread(lambda: list(tmp_path.iterdir())) == [source]

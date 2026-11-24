@@ -107,6 +107,10 @@ stopped before removing or recovering them.
 Locks coordinate one bot process. Discord and SQLite do not share a transaction:
 a process crash or ambiguous upload timeout cannot guarantee exactly-once delivery.
 
+Production encoding lives in `utils/media`. `compression.py` routes delivery
+formats to the static image, GIF and video encoders. Native process ownership,
+metadata probing and temporary output handling are shared within that package.
+
 ## Checks
 
 ```console

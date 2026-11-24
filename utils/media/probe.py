@@ -3,7 +3,11 @@
 import json
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import cast
+
+from utils.media.errors import PreparationError, PreparationFailure
+from utils.media.process import run_media_command
 
 PROBE_ENTRIES = (
     "format=duration:stream=index,codec_type,width,height,duration,"
@@ -127,3 +131,26 @@ def parse_video_source(output: bytes) -> VideoSource:
         _integer(audio.get("index")),
         audio_bps if audio_bps is not None and audio_bps > 0 else None,
     )
+
+
+async def probe_video(source: Path) -> VideoSource:
+    """Run FFprobe and validate the selected source streams."""
+    try:
+        metadata = await run_media_command(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                PROBE_ENTRIES,
+                "-of",
+                "json",
+                str(source),
+            ]
+        )
+    except RuntimeError as error:
+        raise PreparationError(PreparationFailure.INVALID_MEDIA) from error
+    try:
+        return parse_video_source(metadata)
+    except ValueError as error:
+        raise PreparationError(PreparationFailure.INVALID_MEDIA, str(error)) from error

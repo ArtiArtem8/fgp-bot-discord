@@ -33,7 +33,7 @@ from utils import (
     touch_file_exclusive,
     write_to_file_exclusive,
 )
-from utils.compress_utils import encode_delivery_candidate
+from utils.media import encode_delivery_candidate
 from utils.media.errors import PreparationError, PreparationFailure
 from utils.task_utils import finish_owned_task
 

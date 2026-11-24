@@ -17,8 +17,8 @@ from core.services import file_manager as manager_module
 from core.services.file_manager import FileManager
 from tests.doubles import double
 from utils import async_file_utils
-from utils import compress_utils as media_encoder
 from utils.async_file_utils import write_to_file_exclusive
+from utils.media import compression as media_encoder
 
 
 @pytest.fixture(name="manager")

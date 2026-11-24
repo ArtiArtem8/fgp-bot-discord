@@ -8,7 +8,7 @@ import pytest
 
 from core.api_compressor import ApiCompressor, CompressorConfig
 from utils.async_file_utils import hash_file
-from utils.compress_utils import allocate_bitrates
+from utils.media.video import allocate_bitrates
 
 
 @pytest.mark.parametrize("chunk_size", [0, -1])
@@ -58,7 +58,7 @@ async def test_compression_cleans_both_owned_files(
         _ = result.write_bytes(b"ok")
         return result
 
-    monkeypatch.setattr("utils.compress_utils.compress_image", compress)
+    monkeypatch.setattr("utils.media.compression.compress_image", compress)
     compressor = ApiCompressor(CompressorConfig(tmp_path, 2))
     result = await compressor.compress_if_needed(b"large", "file.png")
     assert result.data == b"ok"
