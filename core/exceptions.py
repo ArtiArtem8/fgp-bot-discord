@@ -1,5 +1,65 @@
 """Custom exceptions for the application."""
 
+from enum import StrEnum
+
+from utils.media.errors import PreparationFailure
+
+
+class MediaFailure(StrEnum):
+    """Stable reasons shared by preparation and delivery boundaries."""
+
+    SIZE_LIMIT_EXCEEDED = "size_limit_exceeded"
+    DOWNLOAD_FAILED = "download_failed"
+    DOWNLOAD_TIMEOUT = "download_timeout"
+    DOWNLOAD_LIMIT_EXCEEDED = "download_limit_exceeded"
+    STORAGE_ERROR = "storage_error"
+    DATABASE_ERROR = "database_error"
+    DELIVERY_FORBIDDEN = "delivery_forbidden"
+    DELIVERY_FAILED = "delivery_failed"
+    DELIVERY_UNKNOWN = "delivery_unknown"
+    INTERACTION_EXPIRED = "interaction_expired"
+    UNEXPECTED_ERROR = "unexpected_error"
+
+
+# Messages are intentionally independent of the native/HTTP exception text.
+MEDIA_FAILURE_TEXT: dict[MediaFailure | PreparationFailure, str] = {
+    PreparationFailure.UNSUPPORTED_FORMAT: "This format cannot be prepared.",
+    PreparationFailure.UNSUPPORTED_ANIMATION: "This animation cannot be compressed.",
+    PreparationFailure.INVALID_MEDIA: "The media could not be read.",
+    PreparationFailure.IMAGE_PIXEL_LIMIT: "The image exceeds the pixel limit.",
+    PreparationFailure.INSUFFICIENT_BUDGET: "The encoding budget is too small.",
+    MediaFailure.SIZE_LIMIT_EXCEEDED: "The file is still too large after compression.",
+    PreparationFailure.ENCODER_UNAVAILABLE: "This format is temporarily unavailable.",
+    PreparationFailure.ENCODING_FAILED: "The encoder could not prepare the media.",
+    PreparationFailure.COMPRESSION_TIMEOUT: "Compression did not finish in time.",
+    PreparationFailure.SOURCE_MISSING: "The source file is no longer available.",
+    MediaFailure.DOWNLOAD_FAILED: "The media download failed.",
+    MediaFailure.DOWNLOAD_TIMEOUT: "The media download did not finish in time.",
+    MediaFailure.DOWNLOAD_LIMIT_EXCEEDED: "The media exceeds the download limit.",
+    MediaFailure.STORAGE_ERROR: "The file could not be read or saved.",
+    MediaFailure.DATABASE_ERROR: "The media database operation failed.",
+    MediaFailure.DELIVERY_FORBIDDEN: "The bot cannot send media in this channel.",
+    MediaFailure.DELIVERY_FAILED: "Discord rejected the attachment.",
+    MediaFailure.DELIVERY_UNKNOWN: (
+        "Discord did not confirm delivery. Check the channel before retrying."
+    ),
+    MediaFailure.INTERACTION_EXPIRED: "The private interaction is no longer available.",
+    MediaFailure.UNEXPECTED_ERROR: "The media operation could not be completed.",
+}
+
+
+class MediaError(Exception):
+    """Report a typed failure with optional safe details."""
+
+    def __init__(self, reason: MediaFailure | PreparationFailure) -> None:
+        """Keep the reason available independently of presentation text."""
+        self.reason: MediaFailure | PreparationFailure = reason
+        super().__init__(reason.value)
+
+
+class InvalidCategoryError(ValueError):
+    """An upload requested an unknown media category."""
+
 
 class EnvVarError(Exception):
     """Exception raised when a required environment variable is missing or invalid."""
@@ -37,7 +97,9 @@ class BotNotInitializedError(RuntimeError):
 class FileTooLargeError(Exception):
     """Raised when file remains too large after compression."""
 
-    def __init__(self, size_bytes: int, max_size: int) -> None:
+    def __init__(
+        self, size_bytes: int, max_size: int, *, original_size: int | None = None
+    ) -> None:
         """Initialize with file size details.
 
         :param int size_bytes: Actual file size in bytes
@@ -45,6 +107,7 @@ class FileTooLargeError(Exception):
         """
         self.size_bytes: int = size_bytes
         self.max_size: int = max_size
+        self.original_size: int | None = original_size
         self.size_mb: float = size_bytes / (1024 * 1024)
         self.max_size_mb: float = max_size / (1024 * 1024)
         msg = (
@@ -57,9 +120,13 @@ class FileTooLargeError(Exception):
 class NoReadyFileError(Exception):
     """Unsent records exist, but this request could not prepare a deliverable file."""
 
-    def __init__(self, attempts: int, *, budget_exhausted: bool) -> None:
+    def __init__(
+        self, attempts: int, *, budget_exhausted: bool, detail: str | None = None
+    ) -> None:
         """Describe a bounded preparation failure separately from an empty library."""
-        message = f"Unsent files exist, but {attempts} preparation attempts failed."
+        message = (
+            detail or f"Unsent files exist, but {attempts} preparation attempts failed."
+        )
         if budget_exhausted:
             message += " More candidates remain; try again."
         super().__init__(message)

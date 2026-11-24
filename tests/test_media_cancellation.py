@@ -102,9 +102,7 @@ async def test_repeated_cancellation_waits_for_conversion_move(
 
     monkeypatch.setattr(Path, "replace", blocked_move)
     monkeypatch.setattr(manager_module, "CONVERTED_DIR", tmp_path / "converted")
-    monkeypatch.setattr(
-        manager_module, "compress_image", AsyncMock(return_value=intermediate)
-    )
+    monkeypatch.setattr(media, "compress_image", AsyncMock(return_value=intermediate))
     task = asyncio.create_task(FileManager(database).compress_file(sample_file_record))
     try:
         async with asyncio.timeout(5):
@@ -158,3 +156,96 @@ async def test_repeated_cancellation_waits_for_process_reaping(
     finally:
         release.set()
         _ = await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_cancel_during_native_process_startup(
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child created after cancellation is still killed and reaped."""
+    starting, release, reaped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    kill = MagicMock()
+
+    async def communicate() -> tuple[bytes, bytes]:
+        reaped.set()
+        return b"", b""
+
+    async def start(*_args: str, **_options: object) -> Process:
+        starting.set()
+        _ = await release.wait()
+        return double(Process, returncode=None, communicate=communicate, kill=kill)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    task = asyncio.create_task(media.run_media_command(["encoder"]))
+    try:
+        async with asyncio.timeout(5):
+            _ = await starting.wait()
+            await cancel_and_checkpoint(task)
+            await cancel_and_checkpoint(task)
+            assert not task.done()
+            kill.assert_not_called()
+            release.set()
+            result = await asyncio.gather(task, return_exceptions=True)
+            assert isinstance(result[0], asyncio.CancelledError)
+    finally:
+        release.set()
+        _ = await asyncio.gather(task, return_exceptions=True)
+    kill.assert_called_once()
+    assert reaped.is_set()
+
+
+@pytest.mark.parametrize("stage", ["publish", "cleanup"])
+async def test_cancel_gif_publication_or_cleanup(
+    *,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    """Repeated cancellation cannot release a GIF path before its writer settles."""
+    source = tmp_path / "source.gif"
+    _ = source.write_bytes(b"original")
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    replace, unlink = Path.replace, Path.unlink
+
+    def block() -> None:
+        _ = loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+
+    def replace_candidate(path: Path, destination: Path) -> Path:
+        block()
+        return replace(path, destination)
+
+    def unlink_output(path: Path, *, missing_ok: bool = False) -> None:
+        if path.name == "source_compressed.gif":
+            block()
+        unlink(path, missing_ok=missing_ok)
+
+    async def command(args: list[str]) -> bytes:
+        if stage == "cleanup":
+            msg = "encoder failed"
+            raise RuntimeError(msg)
+        _ = await asyncio.to_thread(Path(args[-1]).write_bytes, b"valid")
+        return b""
+
+    monkeypatch.setattr(media, "run_media_command", command)
+    if stage == "publish":
+        monkeypatch.setattr(Path, "replace", replace_candidate)
+    else:
+        monkeypatch.setattr(Path, "unlink", unlink_output)
+    task = asyncio.create_task(media.compress_image(source, 128))
+    try:
+        async with asyncio.timeout(5):
+            _ = await entered.wait()
+            await cancel_and_checkpoint(task)
+            await cancel_and_checkpoint(task)
+            assert not task.done()
+            release.set()
+            _ = await asyncio.gather(task, return_exceptions=True)
+            assert task.cancelled()
+    finally:
+        release.set()
+        _ = await asyncio.gather(task, return_exceptions=True)
+    assert await asyncio.to_thread(lambda: list(tmp_path.iterdir())) == [source]
+    assert source.read_bytes() == b"original"

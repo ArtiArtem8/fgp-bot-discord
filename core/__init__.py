@@ -7,7 +7,7 @@ from .discord_interaction_utils import get_random_static_emoji, log_command_invo
 from .exceptions import APIError, BotNotInitializedError, EnvVarError
 from .models import FileRecord
 from .repositories import FileRepository
-from .services.delivery_service import IdentifierViewFactories, LocalDeliveryService
+from .services.delivery_service import LocalDeliveryService
 from .services.file_manager import FileManager
 
 __all__ = [
@@ -19,7 +19,6 @@ __all__ = [
     "FileManager",
     "FileRecord",
     "FileRepository",
-    "IdentifierViewFactories",
     "LocalDeliveryService",
     "MediaAPIClient",
     "get_random_static_emoji",

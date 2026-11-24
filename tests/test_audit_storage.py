@@ -17,6 +17,7 @@ from core.services import file_manager as manager_module
 from core.services.file_manager import FileManager
 from tests.doubles import double
 from utils import async_file_utils
+from utils import compress_utils as media_encoder
 from utils.async_file_utils import write_to_file_exclusive
 
 
@@ -135,9 +136,7 @@ async def test_conversion_publication_reconciles_failures(
         )
     output = tmp_path / "encoded.png"
     _ = output.write_bytes(b"small")
-    monkeypatch.setattr(
-        manager_module, "compress_image", AsyncMock(return_value=output)
-    )
+    monkeypatch.setattr(media_encoder, "compress_image", AsyncMock(return_value=output))
     original = manager.db.update_converted_file
 
     async def update(file_hash: str, path: Path, digest: str, size: int) -> None:
@@ -197,7 +196,7 @@ async def test_conversion_coordinates_callers_and_deletion(
         return output
 
     encoder = AsyncMock(side_effect=encode)
-    monkeypatch.setattr(manager_module, "compress_image", encoder)
+    monkeypatch.setattr(media_encoder, "compress_image", encoder)
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         first = tasks.create_task(manager.compress_file_into_db(record))
         _ = await entered.wait()
@@ -309,7 +308,7 @@ async def test_stale_conversion_is_repaired(
     output = tmp_path / "encoded.png"
     _ = output.write_bytes(b"small")
     encoder = AsyncMock(return_value=output)
-    monkeypatch.setattr(manager_module, "compress_image", encoder)
+    monkeypatch.setattr(media_encoder, "compress_image", encoder)
     updated = await manager.compress_file_into_db(record)
     assert updated is not None
     assert updated.converted_path != old

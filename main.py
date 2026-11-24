@@ -181,8 +181,10 @@ class FGPBot(commands.Bot):
     @override
     async def close(self) -> None:
         """Override close method to ensure proper cleanup."""
-        await self.cleanup_resources()
-        await super().close()
+        try:
+            await super().close()
+        finally:
+            await self.cleanup_resources()
 
 
 async def run_bot(settings: Settings) -> None:

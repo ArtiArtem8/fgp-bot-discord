@@ -8,64 +8,50 @@ import pytest
 
 from cogs.local_cog import LocalCog
 from cogs.views.api_views import TagSearchModal, TagSearchView
-from cogs.views.local_views import (
-    CompressionConfirmationView,
-    CompressionOptionView,
-    FileInfoPaginationView,
-)
+from cogs.views.decision import DecisionView
+from cogs.views.local_views import FileInfoPaginationView
 from core.api_client import MediaAPIClient
 from core.exceptions import APIError
 from core.models import FileRecord, Tag
-from core.models.enums import Category
+from core.models.enums import Category, MediaChoice
 from main import FGPBot
 from tests.doubles import InteractionHarness, double
 
 
-@pytest.mark.parametrize(
-    ("kind", "label", "expected"),
-    [
-        ("confirm", "Compress", True),
-        ("confirm", "Cancel", False),
-        ("options", "Try to Compress", "compress"),
-        ("options", "Cancel", False),
-    ],
-)
-async def test_confirmation_callbacks(
-    *,
-    sample_file_record: FileRecord,
-    kind: str,
-    label: str,
-    expected: object,
-) -> None:
-    """Every decision acknowledges the interaction exactly once and stops waiting."""
-    if kind == "confirm":
-        view = CompressionConfirmationView(sample_file_record, 10, 123)
-    else:
-        view = CompressionOptionView(10, sample_file_record, 123)
+@pytest.mark.parametrize("choice", list(MediaChoice))
+async def test_confirmation_callbacks(*, choice: MediaChoice) -> None:
+    """Each action acknowledges its component and unblocks the owner exactly once."""
+    view = DecisionView(123, choice)
     harness = InteractionHarness()
-    for item in view.children:
-        if isinstance(item, discord.ui.Button) and item.label == label:
-            await item.callback(harness.interaction)
-    assert view.choice == expected
+    await view.children[0].callback(harness.interaction)
+    assert view.choice is choice
     assert view.is_finished()
-    harness.edit_response.assert_awaited_once()
-    harness.defer.assert_not_awaited()
+    harness.defer.assert_awaited_once()
+    harness.edit_response.assert_not_awaited()
     await view.on_timeout()
-    assert view.choice == expected
+    assert view.choice is choice
 
 
-async def test_completed_confirmation_cannot_be_changed(
-    *, sample_file_record: FileRecord
-) -> None:
-    """A second queued click cannot replace an action already given to the caller."""
-    view = CompressionConfirmationView(sample_file_record, 10, 123)
+async def test_completed_confirmation_cannot_be_changed() -> None:
+    """A queued second click cannot replace a choice while Discord acknowledges it."""
+    view = DecisionView(123, MediaChoice.COMPRESS, MediaChoice.CANCEL)
     first, second = InteractionHarness(), InteractionHarness()
-    await view.compress.callback(first.interaction)
-    await view.cancel.callback(second.interaction)
-    assert view.choice is True
-    second.respond.assert_awaited_once_with(
-        "This operation has already finished.", ephemeral=True
-    )
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def acknowledge() -> None:
+        entered.set()
+        _ = await release.wait()
+
+    first.defer.side_effect = acknowledge
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        _ = group.create_task(view.children[0].callback(first.interaction))
+        _ = await entered.wait()
+        await view.children[1].callback(second.interaction)
+        release.set()
+    assert view.choice is MediaChoice.COMPRESS
+    second.respond.assert_awaited_once()
+    assert second.respond.call_args is not None
+    assert second.respond.call_args.kwargs["ephemeral"] is True
 
 
 async def test_file_pagination_wraps_and_stops(
@@ -173,8 +159,11 @@ async def test_tag_view_empty_and_failed_response(*, fail: bool) -> None:
     await view.update_display(harness.interaction)
     harness.defer.assert_not_awaited()
     if fail:
-        harness.followup.assert_awaited_once_with(
-            "Failed to update tags.", ephemeral=True
+        harness.followup.assert_not_awaited()
+        assert harness.edit_original.call_args is not None
+        assert (
+            harness.edit_original.call_args.kwargs["content"]
+            == "Failed to update tags."
         )
     else:
         assert view.next_btn.disabled
@@ -224,8 +213,11 @@ async def test_tag_view_reports_request_timeout() -> None:
     harness = InteractionHarness()
     try:
         await view.update_display(harness.interaction)
-        harness.followup.assert_awaited_once_with(
-            "Failed to update tags.", ephemeral=True
+        harness.followup.assert_not_awaited()
+        assert harness.edit_original.call_args is not None
+        assert (
+            harness.edit_original.call_args.kwargs["content"]
+            == "Failed to update tags."
         )
     finally:
         view.stop()

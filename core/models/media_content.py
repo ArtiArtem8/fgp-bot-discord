@@ -1,6 +1,6 @@
 """Media API response models."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -15,7 +15,7 @@ class MediaFile:
 
     size: int
     hash: str
-    url: str
+    url: str = field(repr=False)
     extension: str
 
 

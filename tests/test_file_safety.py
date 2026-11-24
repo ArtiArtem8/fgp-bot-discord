@@ -48,14 +48,17 @@ async def test_compression_cleans_both_owned_files(
     unrelated = tmp_path / "keep.txt"
     _ = unrelated.write_bytes(b"keep")
 
-    async def compress(source: Path, target_size: int) -> Path:
+    async def compress(
+        source: Path, target_size: int, *, output_dir: Path | None = None
+    ) -> Path:
+        assert output_dir is None
         assert await asyncio.to_thread(source.read_bytes) == b"large"
         assert target_size == 2
         result = source.with_stem(source.stem + "_compressed")
         _ = result.write_bytes(b"ok")
         return result
 
-    monkeypatch.setattr("core.api_compressor.compress_image", compress)
+    monkeypatch.setattr("utils.compress_utils.compress_image", compress)
     compressor = ApiCompressor(CompressorConfig(tmp_path, 2))
     result = await compressor.compress_if_needed(b"large", "file.png")
     assert result.data == b"ok"

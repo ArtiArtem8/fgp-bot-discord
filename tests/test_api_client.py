@@ -11,9 +11,41 @@ import pytest
 from aiolimiter import AsyncLimiter
 
 from core.api_client import APIConfig, ContentParams, MediaAPIClient
-from core.exceptions import APIError, EnvVarError
+from core.exceptions import APIError, EnvVarError, MediaError
 from core.models.enums import Category, DateRange, FileType, Rating, SortOrder
 from tests.doubles import double
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        ("https://posts.example.invalid/", "https://posts.example.invalid/posts/42"),
+        ("https://posts.example.invalid:443", "https://posts.example.invalid/posts/42"),
+        ("https://user:synthetic_key@posts.example.invalid", None),
+        ("https://posts.example.invalid/?key=synthetic_key", None),
+        ("https://posts.example.invalid/api", None),
+        ("https://posts.example.invalid/#token", None),
+        ("https://posts.example.invalid:invalid", None),
+        ("https://posts.example.invalid:8080", None),
+    ],
+)
+async def test_canonical_post_uses_api_site_root(
+    *, base_url: str, expected: str | None
+) -> None:
+    """Use the API host for post pages and omit links for non-root URLs."""
+    config = APIConfig(
+        "synthetic_username",
+        "synthetic_key",
+        "tests",
+        base_url,
+    )
+    client = MediaAPIClient(config)
+    try:
+        assert client.canonical_post_url(42) == expected
+        assert client.canonical_post_url(0) is None
+        assert "synthetic" not in repr(config)
+    finally:
+        await client.close()
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,11 +85,19 @@ class Transport:
         self.entered.set()
         if self.wait_for_release:
             _ = await self.release.wait()
+
+        def raise_for_status() -> None:
+            if self.status >= 400:
+                raise aiohttp.ClientResponseError(
+                    double(aiohttp.RequestInfo), (), status=self.status
+                )
+
         yield double(
             aiohttp.ClientResponse,
             status=self.status,
             headers={"Content-Type": self.content_type},
             content=double(aiohttp.StreamReader, iter_chunked=self.chunks),
+            raise_for_status=raise_for_status,
         )
 
 
@@ -165,7 +205,7 @@ async def test_media_url_policy(
 ) -> None:
     """Invalid schemes and embedded credentials fail before any network request."""
     api, transport = client
-    with pytest.raises(APIError, match="absolute HTTPS"):
+    with pytest.raises(MediaError, match="download_failed"):
         _ = await api.download_file(url)
     assert transport.requests == []
 
@@ -212,11 +252,14 @@ async def test_download_rejects_json(
 ) -> None:
     """A JSON error document must not be treated as file bytes."""
     api, _transport = client
-    with pytest.raises(APIError, match="Invalid response"):
+    with pytest.raises(MediaError, match="download_failed"):
         _ = await api.download_file("https://cdn.example.invalid/file")
 
 
-async def test_response_limit(*, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("download", [True, False])
+async def test_response_limit(
+    *, monkeypatch: pytest.MonkeyPatch, download: bool
+) -> None:
     """Streamed bytes are bounded before response validation."""
     api = MediaAPIClient(
         APIConfig(
@@ -226,8 +269,12 @@ async def test_response_limit(*, monkeypatch: pytest.MonkeyPatch) -> None:
     transport = Transport(body=b"[ ]")
     monkeypatch.setattr(api.session, "get", transport.get)
     try:
-        with pytest.raises(APIError, match="size limit"):
-            _ = await api.get_content()
+        if download:
+            with pytest.raises(MediaError, match="download_limit_exceeded"):
+                _ = await api.download_file("https://cdn.example.invalid/file")
+        else:
+            with pytest.raises(APIError, match="size limit"):
+                _ = await api.get_content()
     finally:
         await api.close()
 
@@ -265,6 +312,19 @@ async def test_deadline_and_late_response(
     assert await api.get_content() == []
 
 
+@pytest.mark.parametrize(
+    ("status", "reason"), [(404, "source_missing"), (403, "download_failed")]
+)
+async def test_download_distinguishes_missing_media_from_refusal(
+    *, client: tuple[MediaAPIClient, Transport], status: int, reason: str
+) -> None:
+    """A candidate that disappeared permits a different recovery action."""
+    api, transport = client
+    transport.status = status
+    with pytest.raises(MediaError, match=reason):
+        _ = await api.download_file("https://cdn.example.invalid/media?key=synthetic")
+
+
 @pytest.mark.parametrize("tags", [["cat"], ("cat",)])
 def test_content_filters_do_not_mutate_input(*, tags: Sequence[str]) -> None:
     """All filters compose deterministically without changing the supplied tags."""
@@ -284,7 +344,16 @@ def test_content_filters_do_not_mutate_input(*, tags: Sequence[str]) -> None:
 def test_configuration_rejects_invalid_limits(*, values: dict[str, int]) -> None:
     """Zero workers or unbounded timeouts must fail before creating tasks."""
     with pytest.raises(ValueError, match="positive"):
-        _ = APIConfig("n", "k", "tests", "https://example.invalid", **values)
+        _ = APIConfig(
+            "n",
+            "k",
+            "tests",
+            "https://example.invalid",
+            max_workers=values.get("max_workers", 2),
+            max_requests=values.get("max_requests", 2),
+            request_timeout=values.get("request_timeout", 10),
+            max_response_bytes=values.get("max_response_bytes", 1024),
+        )
 
 
 def test_configuration_from_environment(*, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -307,5 +376,5 @@ def test_configuration_from_environment(*, monkeypatch: pytest.MonkeyPatch) -> N
     assert config.base_url == "https://example.invalid"
     assert config.max_workers == 2
     assert config.request_timeout == 4
-    with pytest.raises(ValueError, match="https"):
+    with pytest.raises(ValueError, match="HTTPS"):
         _ = APIConfig("n", "k", "tests", "http://example.invalid")

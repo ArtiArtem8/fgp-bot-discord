@@ -9,21 +9,123 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import aiohttp
 import aiosqlite
 import discord
 import pytest
 
 import core.services.file_manager as manager_module
+from cogs.local_cog import LocalCog
+from cogs.views.decision import DecisionView
 from config import MAX_FILE_SIZE
 from core.db import Database
-from core.exceptions import NoReadyFileError
+from core.exceptions import FileTooLargeError, MediaError, NoReadyFileError
 from core.models import FileConversion, FileRecord
+from core.models.enums import MediaChoice
 from core.repositories import FileRepository
 from core.services.delivery_service import LocalDeliveryService
 from core.services.file_manager import FileManager
 from main import FGPBot
 from tests.doubles import InteractionHarness, double
+from tests.test_cogs import invoke
+from utils import compress_utils as media_encoder
 from utils import remove_file, touch_file_exclusive
+from utils.media.errors import PreparationError
+
+
+async def test_oversized_replacement_preserves_usable_conversion(
+    *, manager: FileManager, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An encode above a stricter delivery limit cannot replace existing metadata."""
+    source = tmp_path / "media" / "source.png"
+    _ = source.write_bytes(b"original")
+    await manager.load_all_files()
+    record = await manager.db.get_file_record_by_path(source)
+    assert record is not None
+    working = tmp_path / "working.png"
+    _ = working.write_bytes(b"ready")
+    _ = await manager.db.update_converted_file(record.file_hash, working, "old", 5)
+    candidate = tmp_path / "oversize.png"
+    _ = candidate.write_bytes(b"too large")
+    monkeypatch.setattr(
+        media_encoder, "compress_image", AsyncMock(return_value=candidate)
+    )
+
+    with pytest.raises(FileTooLargeError) as error:
+        _ = await manager.compress_file_into_db(record, 4)
+    assert error.value.size_bytes == 9
+    assert error.value.original_size == 8
+    assert not candidate.exists()
+    assert working.read_bytes() == b"ready"
+    assert source.read_bytes() == b"original"
+    current = await manager.db.get_file_record_by_hash(record.file_hash)
+    assert current is not None
+    assert current.converted_path == working
+
+
+async def test_random_preparation_skips_recent_oversize_in_same_budget(
+    *, manager: FileManager, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Reconsider a recently oversized file only for a different limit."""
+    source = tmp_path / "media" / "source.png"
+    _ = source.write_bytes(b"original")
+    await manager.load_all_files()
+    encode = AsyncMock(side_effect=FileTooLargeError(6, 4))
+    monkeypatch.setattr(manager, "compress_file_into_db", encode)
+    with pytest.raises(NoReadyFileError, match="preparation attempt"):
+        _ = await manager.fetch_unsent_file("guild", "meme", target_size=4)
+    with pytest.raises(NoReadyFileError, match="recent attempts"):
+        _ = await manager.fetch_unsent_file("guild", "meme", target_size=4)
+    encode.assert_awaited_once()
+    with pytest.raises(NoReadyFileError, match="preparation attempt"):
+        _ = await manager.fetch_unsent_file("guild", "meme", target_size=5)
+    assert encode.await_count == 2
+
+
+async def test_keep_original_survives_expired_final_status(
+    *, manager: FileManager, tmp_path: Path
+) -> None:
+    """Publishing the original survives failure to display the final confirmation."""
+    cog = LocalCog(double(FGPBot, file_manager=manager, emojis=[], owner_id=123))
+    harness = InteractionHarness()
+    harness.interaction.filesize_limit = 4
+    original = b"original attachment"
+
+    async def edit(**kwargs: object) -> discord.InteractionMessage:
+        view = kwargs.get("view")
+        if isinstance(view, DecisionView):
+            labels = {
+                item.label
+                for item in view.children
+                if isinstance(item, discord.ui.Button)
+            }
+            assert labels == {"Compress", "Keep original", "Cancel"}
+            assert "This dialog expires" in str(kwargs.get("content"))
+            await view.complete(harness.interaction, MediaChoice.KEEP)
+        elif "Original saved" in str(kwargs.get("content", "")):
+            response = double(aiohttp.ClientResponse, status=404, reason="Not Found")
+            msg = "Expired interaction"
+            raise discord.NotFound(response, msg)
+        return message
+
+    edit_message = AsyncMock(side_effect=edit)
+    message = double(discord.InteractionMessage, guild=None, edit=edit_message)
+    harness.edit_original.return_value = message
+    attachment = double(
+        discord.Attachment,
+        filename="original.png",
+        read=AsyncMock(return_value=original),
+    )
+    await invoke(
+        cog.add_file, cog, harness.interaction, file=attachment, category="meme"
+    )
+    stored = await manager.db.get_file_record_by_path(tmp_path / "media/original.png")
+    assert stored is not None
+    assert stored.file_path.read_bytes() == original
+    assert stored.conversion is None
+    assert edit_message.await_count == 3
+    harness.followup.assert_not_awaited()
+    harness.channel_send.assert_not_awaited()
 
 
 @pytest.fixture(name="manager")
@@ -72,7 +174,7 @@ async def test_failed_download_preserves_existing_file(
         filename=existing.name,
         read=AsyncMock(side_effect=OSError("network failed")),
     )
-    with pytest.raises(OSError, match="network failed"):
+    with pytest.raises(MediaError, match="download_failed"):
         _ = await manager.download_file(attachment, "meme")
     assert existing.read_bytes() == b"keep"
 
@@ -165,7 +267,7 @@ async def test_conversion_lifecycle(
         _ = output.write_bytes(b"small")
         return output
 
-    monkeypatch.setattr(manager_module, "compress_image", compress)
+    monkeypatch.setattr(media_encoder, "compress_image", compress)
     await manager.compress_all_large_files()
     converted = await manager.db.get_file_record_by_hash(record.file_hash)
     assert converted is not None
@@ -196,7 +298,8 @@ async def test_invalid_and_missing_uploads(
         created_at=datetime.now(UTC),
     )
     assert await manager.add_file_to_db(record) is None
-    assert await manager.compress_file(record) is None
+    with pytest.raises(PreparationError, match="source_missing"):
+        _ = await manager.compress_file(record)
     await manager.delete_original_file(record)
     await manager.try_unlink(record.file_path)
 
@@ -295,7 +398,7 @@ async def test_cancelled_conversion_removes_owned_output(
     temporary = record.file_path.with_name("temporary.png")
     _ = temporary.write_bytes(b"converted")
     monkeypatch.setattr(
-        manager_module, "compress_image", AsyncMock(return_value=temporary)
+        media_encoder, "compress_image", AsyncMock(return_value=temporary)
     )
     started = asyncio.Event()
     release = asyncio.Event()
@@ -418,7 +521,7 @@ async def test_cancelled_conversion_waits_for_filesystem_work(
     unrelated.parent.mkdir(parents=True)
     _ = unrelated.write_bytes(b"keep")
     monkeypatch.setattr(
-        manager_module, "compress_image", AsyncMock(return_value=temporary)
+        media_encoder, "compress_image", AsyncMock(return_value=temporary)
     )
     started = asyncio.Event()
     release = threading.Event()
@@ -471,7 +574,7 @@ async def test_failed_conversion_cleans_intermediate_files(
     temporary = record.file_path.with_name("temporary.png")
     _ = temporary.write_bytes(b"converted")
     monkeypatch.setattr(
-        manager_module, "compress_image", AsyncMock(return_value=temporary)
+        media_encoder, "compress_image", AsyncMock(return_value=temporary)
     )
 
     def fail_replace(_path: Path, _target: Path) -> Path:
@@ -483,7 +586,8 @@ async def test_failed_conversion_cleans_intermediate_files(
         monkeypatch.setattr(
             manager_module, stage, AsyncMock(side_effect=OSError(stage))
         )
-    assert await manager.compress_file(record) is None
+    with pytest.raises(OSError, match=stage):
+        _ = await manager.compress_file(record)
     assert record.file_path.read_bytes() == b"source"
     assert not temporary.exists()
     assert not list((tmp_path / "converted").rglob("*.png"))

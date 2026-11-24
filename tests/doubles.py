@@ -76,6 +76,16 @@ class InteractionHarness:
 
     def __post_init__(self) -> None:
         """Construct a response-capable NSFW text-channel interaction."""
+        self.channel_send.return_value = double(discord.Message, id=789)
+        flags = discord.MessageFlags(ephemeral=True)
+        message = double(
+            discord.InteractionMessage,
+            guild=None,
+            id=876,
+            flags=flags,
+            edit=AsyncMock(),
+        )
+        self.edit_original.return_value = message
         channel = double(discord.TextChannel, send=self.channel_send, nsfw=True, id=456)
         response = double(
             discord.InteractionResponse,
@@ -83,6 +93,7 @@ class InteractionHarness:
             send_message=self.respond,
             edit_message=self.edit_response,
             is_done=self.done,
+            type=discord.InteractionResponseType.deferred_channel_message,
             send_modal=self.send_modal,
         )
         self.interaction = double(
@@ -95,4 +106,7 @@ class InteractionHarness:
             guild_id=456,
             edit_original_response=self.edit_original,
             command=None,
+            is_expired=lambda: False,
+            filesize_limit=10 * 2**20,
+            original_response=AsyncMock(return_value=message),
         )

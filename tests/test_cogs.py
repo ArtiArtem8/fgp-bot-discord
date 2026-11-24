@@ -17,6 +17,7 @@ from cogs.local_cog import LocalCog
 from cogs.no_prefix_cog import PrefixBlockerCog
 from cogs.views.api_views import TagSearchView
 from core.api_client import MediaAPIClient
+from core.exceptions import InvalidCategoryError
 from core.models import FileRecord
 from core.models.enums import Category
 from core.repositories import FileRepository
@@ -71,6 +72,10 @@ async def test_local_delivery_dispatch(
         identifier=identifier,
     )
     harness.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+    assert harness.edit_original.call_args is not None
+    search = "Searching for meme..." if kind == "meme" else "Searching for private..."
+    assert harness.edit_original.call_args.kwargs["content"] == f"{search} 🙂"
+    harness.followup.assert_not_awaited()
     (by_id if identifier else random).assert_awaited_once()
 
 
@@ -105,7 +110,7 @@ async def test_add_file_dispatch(
     harness = InteractionHarness()
     message = double(discord.WebhookMessage)
     monkeypatch.setattr(message, "edit", AsyncMock(return_value=message))
-    harness.followup.return_value = message
+    harness.edit_original.return_value = message
     monkeypatch.setattr(
         bot.file_manager, "download_file", AsyncMock(return_value=sample_file_record)
     )
@@ -127,12 +132,20 @@ async def test_add_file_dispatch(
     )
     discard.assert_awaited_once()
     if duplicate:
+        harness.followup.assert_not_awaited()
+        harness.channel_send.assert_not_awaited()
+        assert harness.edit_original.call_args is not None
+        assert "File already exists in database!" in str(
+            harness.edit_original.call_args.kwargs["content"]
+        )
         add.assert_not_awaited()
     else:
         add.assert_awaited_once()
 
 
-@pytest.mark.parametrize("error", [ValueError("category"), OSError("download")])
+@pytest.mark.parametrize(
+    "error", [InvalidCategoryError("category"), OSError("download")]
+)
 async def test_add_file_errors(
     *, error: Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -141,7 +154,7 @@ async def test_add_file_errors(
     cog = LocalCog(bot)
     harness = InteractionHarness()
     edit = AsyncMock()
-    harness.followup.return_value = double(discord.WebhookMessage, edit=edit)
+    harness.edit_original.return_value = double(discord.WebhookMessage, edit=edit)
     monkeypatch.setattr(bot.file_manager, "download_file", AsyncMock(side_effect=error))
     await invoke(
         cog.add_file,
@@ -150,7 +163,10 @@ async def test_add_file_errors(
         file=double(discord.Attachment),
         category="meme",
     )
-    edit.assert_awaited_once()
+    assert harness.edit_original.call_args is not None
+    assert harness.edit_original.call_args.kwargs["content"] != "Downloading file..."
+    harness.followup.assert_not_awaited()
+    harness.channel_send.assert_not_awaited()
 
 
 async def test_cancelled_upload_discards_only_pending_files(
@@ -162,7 +178,7 @@ async def test_cancelled_upload_discards_only_pending_files(
     harness = InteractionHarness()
     message = double(discord.WebhookMessage)
     message.edit = AsyncMock(return_value=message)
-    harness.followup.return_value = message
+    harness.edit_original.return_value = message
     monkeypatch.setattr(
         bot.file_manager, "download_file", AsyncMock(return_value=sample_file_record)
     )
@@ -219,7 +235,9 @@ async def test_remove_file(
     bot = local_bot()
     cog = LocalCog(bot)
     harness = InteractionHarness()
-    harness.followup.return_value = double(discord.WebhookMessage, edit=AsyncMock())
+    harness.edit_original.return_value = double(
+        discord.WebhookMessage, edit=AsyncMock()
+    )
     monkeypatch.setattr(
         bot.file_manager,
         "get_file_record_by_hash",
@@ -254,7 +272,7 @@ async def test_file_info(
     """Information lookup handles absent, single and paginated matches."""
     cog = LocalCog(local_bot())
     harness = InteractionHarness()
-    harness.followup.return_value = double(
+    harness.edit_original.return_value = double(
         discord.WebhookMessage, edit=AsyncMock(), guild=None
     )
     monkeypatch.setattr(
@@ -420,7 +438,7 @@ async def test_remove_does_not_report_false_success(
     cog = LocalCog(bot)
     harness = InteractionHarness()
     edit = AsyncMock()
-    harness.followup.return_value = double(discord.WebhookMessage, edit=edit)
+    harness.edit_original.return_value = double(discord.WebhookMessage, edit=edit)
     monkeypatch.setattr(
         bot.file_manager,
         "get_file_record_by_hash",

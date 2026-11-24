@@ -13,6 +13,8 @@ uv run --locked python main.py
 Set `DISCORD_BOT_TOKEN` and optionally `DISCORD_BOT_OWNER_ID` in the environment
 or a local `.env`. Environment values take priority. The media API requires
 `MEDIA_USERNAME`, `MEDIA_API_KEY`, `MEDIA_USER_AGENT` and `MEDIA_BASE_URL`.
+When `MEDIA_BASE_URL` is the provider's HTTPS site root, successful `/e`
+requests link the delivered post at `/posts/<id>` in the initiator's private panel.
 Startup validates settings and creates data directories. Conversions require
 FFmpeg, ffprobe and gifsicle on PATH; preflight checks their versions and codecs.
 
@@ -72,20 +74,32 @@ stopped before removing or recovering them.
 
 ### Limits and repeat prevention
 
-- Upload input is limited to 100 MiB; outgoing files must fit the configured
-  10 MiB limit. Oversized delivery offers compression or cancellation.
+- Upload input is limited to 100 MiB. Outgoing files must fit both the configured
+  10 MiB ceiling and Discord's limit. `/a` can keep an oversized original
+  without a conversion. Specific-file requests can try compression and
+  oversized GIFs can be converted to MP4 after confirmation.
 - Local random delivery tracks successful sends per guild in SQLite. Selection,
   upload and accounting are serialized per guild/category. Failed uploads remain
-  eligible; explicitly selecting a file by identifier can send it again.
+  eligible. Recent oversized encodes are skipped for 15 minutes at the same
+  limit during random selection.
 - `/e` considers the entire returned candidate list before reporting repeats.
-  Its history holds the latest 10,000 successful `(chat, media hash)` pairs across
-  chats and resets on restart. A file may be sent to another chat. The private
-  status is separate from the public media followup.
+  In-flight candidates are reserved per channel until the operation finishes.
+  A request can try up to three candidates from the original filtered results.
+  History holds the latest 10,000 confirmed channel and media pairs and resets
+  on restart.
+- Media workflow statuses and controls stay private. Public delivery is a
+  separate attachment-only message. If the private panel becomes unavailable
+  before sending, the request stops. Confirmed sends still count if the final
+  status edit fails. An unconfirmed send asks the user to check the channel.
 - Local and API conversions share two encoder slots and a 300-second total
   budget, including queueing and encoding attempts. Cancellation waits for active
   native filesystem/Pillow work before cleaning outputs. Static images over
-  40 million pixels are rejected. APNG is sent unchanged if it fits the upload
-  limit; APNG compression is unsupported.
+  40 million pixels are rejected during compression. Fitting originals pass
+  through, including animated WebP and APNG. They can retain embedded metadata.
+- Static WebP compression preserves transparency. Compressed MOV, AVI, MKV and
+  MP4 use H.264/AAC in MP4. WebM uses VP9/Opus. GIF-to-MP4 can lose transparency
+  and change looping behavior. Oversized candidates are discarded before
+  publication or upload.
 - `/u` detects changed content even when its size is unchanged. Missing originals
   retain their records while a conversion exists or the media root is unavailable.
   Deletion failures retain metadata so removal can be retried.
@@ -106,8 +120,9 @@ The runner also accepts an existing virtual environment's Python. Static checks
 include dependency consistency, Ruff format/lint, basedpyright `all`, ty with all
 rules as errors, Pylint (10.0), complexipy (maximum 15), Vulture and `uv audit`.
 The default lane additionally runs regression tests with statement and branch
-coverage (minimum 90%). `media` exercises real encoders; `benchmark` runs storage
-benchmarks without coverage. Use focused pytest selections for scoped fixes.
+coverage (minimum 90%). The `media` lane runs real FFmpeg and gifsicle tests.
+The `benchmark` lane runs storage benchmarks without coverage. Use focused
+pytest selections for scoped fixes.
 Tests use temporary storage and do not connect to the live bot or use its tokens.
 
 CI runs gates on Windows/Linux with Python 3.12, additional tests on 3.13/3.14,

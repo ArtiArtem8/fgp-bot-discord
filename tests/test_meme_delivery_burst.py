@@ -28,7 +28,7 @@ def burst_interaction(
 ) -> InteractionHarness:
     """Capture uploaded bytes while holding the first upload in each guild."""
 
-    async def upload(*, file: discord.File) -> None:
+    async def upload(*, file: discord.File, **_kwargs: object) -> None:
         uploads[guild_id].append(hashlib.sha256(file.fp.read()).hexdigest())
         if all(uploads.values()):
             started.set()
@@ -41,7 +41,7 @@ def burst_interaction(
         discord.TextChannel, id=channel_id, send=harness.channel_send, nsfw=True
     )
     message = double(discord.WebhookMessage, guild=None, edit=AsyncMock())
-    harness.followup.return_value = message
+    harness.edit_original.return_value = message
     return harness
 
 

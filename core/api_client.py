@@ -10,17 +10,20 @@ import asyncio
 import base64
 import logging
 import os
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Self
+from urllib.parse import urlsplit
 
 import aiohttp
 from aiolimiter import AsyncLimiter
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
-from core.exceptions import APIError, EnvVarError
+from core.exceptions import APIError, EnvVarError, MediaError, MediaFailure
 from core.models import Tag
 from core.models.media_content import is_media_url, parse_posts
+from utils.media.errors import PreparationFailure
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -40,8 +43,8 @@ _TAGS = TypeAdapter[list[Tag]](list[Tag])
 class _QueueRequest:
     """Request details and the future receiving the result."""
 
-    url: str
-    params: Mapping[str, str | int]
+    url: str = field(repr=False)
+    params: Mapping[str, str | int] = field(repr=False)
     future: asyncio.Future[ResponseData]
     authenticated: bool
 
@@ -58,7 +61,7 @@ class ContentParams:
     :param int | None max_filesize_mb: Maximum file size in MB (default: None)
     """
 
-    tags: Sequence[str] | None = None
+    tags: Sequence[str] | None = field(default=None, repr=False)
     rating: Rating | None = None
     file_type: FileType | None = None
     sort_order: SortOrder | None = None
@@ -104,10 +107,10 @@ class APIConfig:
     :param int request_timeout: Request timeout in seconds (default: 10)
     """
 
-    username: str
-    api_key: str
-    user_agent: str
-    base_url: str
+    username: str = field(repr=False)
+    api_key: str = field(repr=False)
+    user_agent: str = field(repr=False)
+    base_url: str = field(repr=False)
     max_workers: int = 2
     max_requests: int = 2
     request_timeout: int = 10
@@ -116,9 +119,8 @@ class APIConfig:
     def __post_init__(self) -> None:
         """Validate the base URL format after initialization."""
         if not self.base_url.startswith("https://"):
-            msg = "Base URL must start with https:// (got %s)"
-            logger.error(msg, self.base_url)
-            raise ValueError(msg % self.base_url)
+            msg = "Media API base URL must use HTTPS"
+            raise ValueError(msg)
         if (
             min(
                 self.max_workers,
@@ -227,6 +229,28 @@ class MediaAPIClient:
         encoded = base64.b64encode(credentials).decode()
         return {"Authorization": f"Basic {encoded}"}
 
+    def canonical_post_url(self, content_id: int) -> str | None:
+        """Build a post page URL from the API's HTTPS site root."""
+        origin = self.config.base_url
+        if content_id <= 0 or not is_media_url(origin):
+            return None
+        try:
+            site = urlsplit(origin)
+            if site.port not in (None, 443):
+                return None
+        except ValueError:
+            return None
+        host = site.hostname
+        if (
+            site.path not in ("", "/")
+            or "?" in origin
+            or "#" in origin
+            or host is None
+            or not re.fullmatch(r"[a-zA-Z0-9.-]+", host)
+        ):
+            return None
+        return f"https://{host}/posts/{content_id}"
+
     async def _worker(self) -> None:
         """Process requests from the queue indefinitely.
 
@@ -293,12 +317,9 @@ class MediaAPIClient:
                 raise APIError(msg)
 
             content_type: str = response.headers.get("Content-Type", "")
-            body = bytearray()
-            async for chunk in response.content.iter_chunked(65536):
-                if len(body) + len(chunk) > self.config.max_response_bytes:
-                    msg = "API response exceeds the configured size limit"
-                    raise APIError(msg)
-                body.extend(chunk)
+            body = await self._read_body(response, request)
+            if body is None:
+                return
             try:
                 data = (
                     _JSON.validate_json(body)
@@ -310,6 +331,22 @@ class MediaAPIClient:
                 raise APIError(msg) from None
             if not future.done():
                 future.set_result(data)
+
+    async def _read_body(
+        self, response: aiohttp.ClientResponse, request: _QueueRequest
+    ) -> bytearray | None:
+        """Read bounded bytes or stop when the owning request is cancelled."""
+        body = bytearray()
+        async for chunk in response.content.iter_chunked(65536):
+            if request.future.cancelled():
+                return None
+            if len(body) + len(chunk) > self.config.max_response_bytes:
+                if not request.authenticated:
+                    raise MediaError(MediaFailure.DOWNLOAD_LIMIT_EXCEEDED)
+                msg = "API response exceeds the configured size limit"
+                raise APIError(msg)
+            body.extend(chunk)
+        return body
 
     async def get_content(
         self,
@@ -390,12 +427,22 @@ class MediaAPIClient:
         :raises TimeoutError: If the request deadline expires.
         """
         if not is_media_url(url):
-            msg = "Media URL must be an absolute HTTPS URL without credentials"
-            raise APIError(msg)
-        response = await self._submit(url, {}, authenticated=False)
+            raise MediaError(MediaFailure.DOWNLOAD_FAILED)
+        try:
+            response = await self._submit(url, {}, authenticated=False)
+        except TimeoutError as error:
+            raise MediaError(MediaFailure.DOWNLOAD_TIMEOUT) from error
+        except aiohttp.ClientResponseError as error:
+            reason = (
+                PreparationFailure.SOURCE_MISSING
+                if error.status in (HTTPStatus.NOT_FOUND, HTTPStatus.GONE)
+                else MediaFailure.DOWNLOAD_FAILED
+            )
+            raise MediaError(reason) from error
+        except (APIError, aiohttp.ClientError) as error:
+            raise MediaError(MediaFailure.DOWNLOAD_FAILED) from error
         if not isinstance(response, bytes):
-            msg = "Invalid response for media download"
-            raise APIError(msg)
+            raise MediaError(MediaFailure.DOWNLOAD_FAILED)
         return response
 
     async def _enqueue_request(

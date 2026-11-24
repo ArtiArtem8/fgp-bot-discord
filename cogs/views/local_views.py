@@ -1,7 +1,7 @@
 """Interactive view components for local content workflows."""
 
 from collections.abc import Sequence
-from typing import Literal, Protocol, override
+from typing import Protocol, override
 
 import discord
 from discord import Interaction, ui
@@ -19,96 +19,6 @@ class FileInfoPresenterProtocol(Protocol):
     def get_random_emoji(self, guild: discord.Guild | None) -> str:
         """Return random emoji text for a guild context."""
         ...
-
-
-class DecisionView(ui.View):
-    """Own a single terminal choice, including clicks queued before stop()."""
-
-    def __init__(self, timeout: float, actor_id: int) -> None:
-        """Initialize a pending decision with a finite interaction lifetime."""
-        super().__init__(timeout=timeout)
-        self.actor_id: int = actor_id
-        self.choice: bool | Literal["compress", "send"] | None = None
-
-    @override
-    async def interaction_check(self, interaction: Interaction) -> bool:
-        """Only the initiating user may claim this decision."""
-        if interaction.user.id == self.actor_id:
-            return True
-        _ = await interaction.response.send_message(
-            "Only the command author can use these controls.", ephemeral=True
-        )
-        return False
-
-    async def complete(
-        self, interaction: Interaction, *, choice: bool | Literal["compress", "send"]
-    ) -> None:
-        """Claim the decision before awaiting Discord and remove its controls."""
-        if not await self.interaction_check(interaction):
-            return
-        if self.is_finished():
-            _ = await interaction.response.send_message(
-                "This operation has already finished.", ephemeral=True
-            )
-            return
-        self.choice = choice
-        self.stop()
-        if choice is False:
-            _ = await interaction.response.edit_message(
-                content=f"{interaction.user.mention} Operation cancelled", view=None
-            )
-        else:
-            _ = await interaction.response.edit_message(view=None)
-
-
-class CompressionConfirmationView(DecisionView):
-    """Confirm compression of a newly uploaded file."""
-
-    def __init__(self, file_record: FileRecord, timeout: float, actor_id: int) -> None:
-        """Keep the pending source file and decision lifetime."""
-        super().__init__(timeout, actor_id)
-        self.file_record: FileRecord = file_record
-
-    @ui.button(label="Compress", style=discord.ButtonStyle.green)
-    async def compress(
-        self,
-        interaction: Interaction,
-        _button: ui.Button["CompressionConfirmationView"],
-    ) -> None:
-        """Confirm compression exactly once."""
-        await self.complete(interaction, choice=True)
-
-    @ui.button(label="Cancel", style=discord.ButtonStyle.red)
-    async def cancel(
-        self,
-        interaction: Interaction,
-        _button: ui.Button["CompressionConfirmationView"],
-    ) -> None:
-        """Cancel the pending upload."""
-        await self.complete(interaction, choice=False)
-
-
-class CompressionOptionView(DecisionView):
-    """Choose compression or cancellation."""
-
-    def __init__(self, timeout: float, file_record: FileRecord, actor_id: int) -> None:
-        """Keep the selected source file and decision lifetime."""
-        super().__init__(timeout, actor_id)
-        self.file_record: FileRecord = file_record
-
-    @ui.button(label="Try to Compress", style=discord.ButtonStyle.green)
-    async def compress(
-        self, interaction: Interaction, _button: ui.Button["CompressionOptionView"]
-    ) -> None:
-        """Choose compression exactly once."""
-        await self.complete(interaction, choice="compress")
-
-    @ui.button(label="Cancel", style=discord.ButtonStyle.red)
-    async def cancel(
-        self, interaction: Interaction, _button: ui.Button["CompressionOptionView"]
-    ) -> None:
-        """Cancel the pending delivery."""
-        await self.complete(interaction, choice=False)
 
 
 class FileInfoPaginationView(ui.View):

@@ -1,198 +1,107 @@
-"""Tests for [`ApiCompressor`](core/api_compressor.py)."""
+"""API preparation owns candidate files and returns bytes only when they fit."""
 
-from __future__ import annotations
-
+import asyncio
 from pathlib import Path
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-import core.api_compressor as api_compressor_module
+import core.api_compressor as compressor_module
 from core.api_compressor import ApiCompressor, CompressorConfig
-from core.exceptions import FileTooLargeError
+from utils import compress_utils as encoding
 from utils.compress_utils import VideoEncoding
+from utils.media.errors import PreparationError, PreparationFailure
 
 
-class TestApiCompressorPublicBehavior:
-    """Verify public compression workflow behavior."""
-
-    @pytest.mark.asyncio
-    async def test_compress_if_needed_returns_original_when_file_is_small(
-        self,
-        *,
-        tmp_path: Path,
-    ) -> None:
-        """Small files should bypass compression and preserve original metadata."""
-        compressor = ApiCompressor(
-            CompressorConfig(temp_dir=tmp_path, max_file_size=16),
-        )
-        data = b"small-file"
-
-        result = await compressor.compress_if_needed(data, "image.png")
-
-        assert result.data == data
-        assert result.filename == "image.png"
-        assert result.was_compressed is False
-        assert result.original_size == len(data)
-        assert result.final_size == len(data)
-
-    @pytest.mark.asyncio
-    async def test_compress_if_needed_returns_compressed_result_for_large_file(
-        self,
-        *,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-    ) -> None:
-        """Large files should use the compression pipeline and cleanup temp files."""
-        compressor = ApiCompressor(
-            CompressorConfig(temp_dir=tmp_path, max_file_size=4),
-        )
-        temp_path = tmp_path / "source.png"
-        compressed_path = tmp_path / "source_compressed.png"
-        compressed_data = b"ok"
-
-        write_temp_file = AsyncMock(return_value=temp_path)
-        compress_file = AsyncMock(return_value=compressed_path)
-        read_file = AsyncMock(return_value=compressed_data)
-        cleanup_file = AsyncMock()
-
-        monkeypatch.setattr(compressor, "_write_temp_file", write_temp_file)
-        monkeypatch.setattr(compressor, "_compress_file", compress_file)
-        monkeypatch.setattr(compressor, "_read_file", read_file)
-        monkeypatch.setattr(compressor, "_cleanup_file", cleanup_file)
-
-        result = await compressor.compress_if_needed(b"toolarge", "image.png")
-
-        write_temp_file.assert_awaited_once_with(b"toolarge", "image.png")
-        compress_file.assert_awaited_once_with(temp_path)
-        read_file.assert_awaited_once_with(compressed_path)
-        assert cleanup_file.await_args_list[-1] == call(temp_path)
-        assert result.data == compressed_data
-        assert result.filename == compressed_path.name
-        assert result.was_compressed is True
-        assert result.original_size == len(b"toolarge")
-        assert result.final_size == len(compressed_data)
-
-    @pytest.mark.asyncio
-    async def test_compress_if_needed_raises_when_compressed_file_stays_too_large(
-        self,
-        *,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-    ) -> None:
-        """Oversized compressed results should raise compression-size errors."""
-        compressor = ApiCompressor(
-            CompressorConfig(temp_dir=tmp_path, max_file_size=3),
-        )
-        temp_path = tmp_path / "source.png"
-        compressed_path = tmp_path / "source_compressed.png"
-        cleanup_file = AsyncMock()
-
-        monkeypatch.setattr(
-            compressor,
-            "_write_temp_file",
-            AsyncMock(return_value=temp_path),
-        )
-        monkeypatch.setattr(
-            compressor,
-            "_compress_file",
-            AsyncMock(return_value=compressed_path),
-        )
-        monkeypatch.setattr(
-            compressor,
-            "_read_file",
-            AsyncMock(return_value=b"still-too-big"),
-        )
-        monkeypatch.setattr(compressor, "_cleanup_file", cleanup_file)
-
-        with pytest.raises(FileTooLargeError):
-            _ = await compressor.compress_if_needed(b"toolarge", "image.png")
-
-        assert cleanup_file.await_args_list[-1] == call(temp_path)
-
-    @pytest.mark.asyncio
-    async def test_compress_if_needed_cleans_temp_file_when_compression_fails(
-        self,
-        *,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-    ) -> None:
-        """Temporary files should be cleaned even when compression raises."""
-        compressor = ApiCompressor(
-            CompressorConfig(temp_dir=tmp_path, max_file_size=4),
-        )
-        temp_path = tmp_path / "source.png"
-        cleanup_file = AsyncMock()
-
-        monkeypatch.setattr(
-            compressor,
-            "_write_temp_file",
-            AsyncMock(return_value=temp_path),
-        )
-        monkeypatch.setattr(
-            compressor,
-            "_compress_file",
-            AsyncMock(side_effect=RuntimeError("compression failed")),
-        )
-        monkeypatch.setattr(compressor, "_cleanup_file", cleanup_file)
-
-        with pytest.raises(RuntimeError, match="compression failed"):
-            _ = await compressor.compress_if_needed(b"toolarge", "image.png")
-
-        assert cleanup_file.await_args_list[-1] == call(temp_path)
+async def test_small_original_bypasses_encoding(*, tmp_path: Path) -> None:
+    """Preserve the original bytes and use a format-based public name."""
+    compressor = ApiCompressor(CompressorConfig(tmp_path, max_file_size=16))
+    result = await compressor.compress_if_needed(b"small-file", "source.webp")
+    assert result.data == b"small-file"
+    assert result.filename == "image.webp"
+    assert not result.was_compressed
+    assert result.original_size == result.final_size == 10
+    assert result.target_size == 16
+    assert not await asyncio.to_thread(lambda: list(tmp_path.iterdir()))
 
 
-class TestApiCompressorRouting:
-    """Verify internal file-type routing for compression."""
+@pytest.mark.parametrize("fits", [True, False])
+async def test_candidate_is_measured_before_reading(
+    *, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fits: bool
+) -> None:
+    """Oversize is an outcome, unread into memory, with all owned paths removed."""
+    compressor = ApiCompressor(CompressorConfig(tmp_path, max_file_size=4))
+    candidate = tmp_path / "candidate.png"
+    data = b"ok" if fits else b"too-big"
+    _ = candidate.write_bytes(data)
+    encode = AsyncMock(return_value=candidate)
+    read = Mock(return_value=data)
+    monkeypatch.setattr(compressor_module, "encode_delivery_candidate", encode)
+    monkeypatch.setattr(compressor, "_read", read)
+    result = await compressor.compress_if_needed(b"toolarge", "image.png")
+    assert result.data == (data if fits else None)
+    assert result.original_size == 8
+    assert result.final_size == len(data)
+    assert result.target_size == 4
+    assert result.filename == "image.png"
+    assert result.was_compressed
+    assert read.call_count == int(fits)
+    assert not await asyncio.to_thread(lambda: list(tmp_path.iterdir()))
 
-    @pytest.mark.parametrize(
-        ("filename", "compressor_name", "expected_container"),
-        [
-            pytest.param("image.png", "compress_image", None, id="image"),
-            pytest.param("video.webm", "compress_video", "webm", id="video"),
-        ],
+
+async def test_failed_encode_cleans_staged_source(
+    *, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Propagate a typed error and remove the input staged by the compressor."""
+    compressor = ApiCompressor(CompressorConfig(tmp_path, max_file_size=4))
+    monkeypatch.setattr(
+        compressor_module,
+        "encode_delivery_candidate",
+        AsyncMock(side_effect=PreparationError(PreparationFailure.ENCODER_UNAVAILABLE)),
     )
-    @pytest.mark.asyncio
-    async def test_compress_file_routes_supported_suffix(
-        self,
-        *,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-        filename: str,
-        compressor_name: str,
-        expected_container: str | None,
-    ) -> None:
-        """Supported files should reach the matching compression utility."""
-        compressor = ApiCompressor(
-            CompressorConfig(temp_dir=tmp_path, max_file_size=1024),
+    with pytest.raises(PreparationError, match="encoder_unavailable"):
+        _ = await compressor.compress_if_needed(b"toolarge", "image.png")
+    assert not await asyncio.to_thread(lambda: list(tmp_path.iterdir()))
+
+
+@pytest.mark.parametrize(
+    ("filename", "output_suffix", "container"),
+    [
+        ("image.webp", ".webp", None),
+        ("video.webm", ".webm", "webm"),
+        ("video.mov", ".mp4", "mp4"),
+    ],
+)
+async def test_preparation_selects_delivery_container(
+    *,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+    output_suffix: str,
+    container: str | None,
+) -> None:
+    """Use the encoder's actual suffix and retain the existing WebM policy."""
+    candidate = tmp_path / f"encoded{output_suffix}"
+    _ = candidate.write_bytes(b"encoded")
+    compress = AsyncMock(return_value=candidate)
+    monkeypatch.setattr(
+        encoding, "compress_image" if container is None else "compress_video", compress
+    )
+    compressor = ApiCompressor(CompressorConfig(tmp_path, max_file_size=16))
+    result = await compressor.compress_if_needed(b"source" * 3, filename)
+    compress.assert_awaited_once()
+    assert compress.call_args is not None
+    if container is not None:
+        assert compress.call_args.kwargs["encoding"] == VideoEncoding(
+            container=container
         )
-        compressed_path = tmp_path / f"compressed{Path(filename).suffix}"
-        _ = compressed_path.write_bytes(b"ok")
-        compress = AsyncMock(return_value=compressed_path)
+    assert result.filename.endswith(output_suffix)
 
-        monkeypatch.setattr(api_compressor_module, compressor_name, compress)
 
-        result = await compressor.compress_if_needed(b"x" * 1025, filename)
-
-        compress.assert_awaited_once()
-        assert compress.call_args is not None
-        assert compress.call_args.args[1:] == (1024,)
-        if expected_container is not None:
-            assert compress.call_args.kwargs == {
-                "encoding": VideoEncoding(container=expected_container)
-            }
-        assert result.filename == compressed_path.name
-
-    @pytest.mark.asyncio
-    async def test_compress_file_rejects_unsupported_suffix(
-        self,
-        *,
-        tmp_path: Path,
-    ) -> None:
-        """Unsupported file types should raise a clear `ValueError`."""
-        compressor = ApiCompressor(
-            CompressorConfig(temp_dir=tmp_path, max_file_size=2048),
-        )
-
-        with pytest.raises(ValueError, match=r"Unsupported file type: \.txt"):
-            _ = await compressor.compress_if_needed(b"x" * 2049, "notes.txt")
+async def test_unsupported_large_source_has_typed_failure(*, tmp_path: Path) -> None:
+    """A format the encoder cannot process does not become a successful conversion."""
+    compressor = ApiCompressor(CompressorConfig(tmp_path, max_file_size=4))
+    with pytest.raises(PreparationError) as error:
+        _ = await compressor.compress_if_needed(b"toolarge", "notes.txt")
+    assert error.value.reason is PreparationFailure.UNSUPPORTED_FORMAT
+    assert not await asyncio.to_thread(lambda: list(tmp_path.iterdir()))

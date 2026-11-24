@@ -2,7 +2,7 @@
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from pydantic import TypeAdapter
@@ -25,7 +25,7 @@ CATEGORY_MAP: dict[Path, str] = {MEME_DIR: "meme", PRIVATE_DIR: "private"}
 class Settings:
     """Validated startup values; environment overrides dotenv defaults."""
 
-    token: str
+    token: str = field(repr=False)
     owner_id: int
     log_filename: str = "fgp_bot.log"
     log_level: str = "INFO"

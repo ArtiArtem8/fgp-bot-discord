@@ -75,6 +75,24 @@ async def test_expired_error_response_does_not_escape() -> None:
         await bot.close()
 
 
+async def test_error_on_public_defer_does_not_edit_or_send_followup(
+    *, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A legacy first followup may inherit visibility from a public defer."""
+    harness = InteractionHarness()
+    harness.done.return_value = True
+    message = double(discord.InteractionMessage, flags=discord.MessageFlags())
+    monkeypatch.setattr(
+        harness.interaction, "original_response", AsyncMock(return_value=message)
+    )
+    await report_command_error(
+        harness.interaction, discord.app_commands.AppCommandError("synthetic_secret")
+    )
+    harness.edit_original.assert_not_awaited()
+    harness.followup.assert_not_awaited()
+    harness.channel_send.assert_not_awaited()
+
+
 def test_import_does_not_create_resources() -> None:
     """A fresh process can import main while startup side effects are forbidden."""
     source = """

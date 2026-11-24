@@ -1,25 +1,24 @@
-"""Compression service for API-downloaded files."""
+"""Prepare API downloads with a consistent upload limit and owned temporary files."""
 
 import asyncio
-import logging
 import uuid
-from contextlib import AsyncExitStack
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-import aiofiles
-
 from config import MAX_FILE_SIZE, TEMP_DIR
-from core.exceptions import FileTooLargeError
+from utils import get_file_size
 from utils.async_file_utils import write_to_file_exclusive
-from utils.compress_utils import VideoEncoding, compress_image, compress_video
-
-logger = logging.getLogger(__name__)
+from utils.compress_utils import encode_delivery_candidate
+from utils.media.errors import PreparationError, PreparationFailure
+from utils.media.formats import attachment_name
+from utils.task_utils import finish_owned_task
 
 
 @dataclass(frozen=True, slots=True)
 class CompressorConfig:
-    """Configuration for ApiCompressor."""
+    """Temporary directory and configured delivery limit."""
 
     temp_dir: Path = TEMP_DIR
     max_file_size: int = MAX_FILE_SIZE
@@ -27,140 +26,101 @@ class CompressorConfig:
 
 @dataclass(frozen=True, slots=True)
 class CompressionResult:
-    """Result of compression operation."""
+    """Own upload-ready bytes or describe an oversized candidate with no payload."""
 
-    data: bytes
+    data: bytes | None
     filename: str
     was_compressed: bool
     original_size: int
     final_size: int
+    target_size: int
 
 
-# File extension mappings
-_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".gif"})
-_VIDEO_EXTENSIONS = frozenset({".mp4", ".avi", ".mov", ".mkv", ".webm"})
-
-
-# This resource owner exposes one complete compression operation.
-# pylint: disable-next=too-few-public-methods
 class ApiCompressor:
-    """Handles temporary file storage and compression for API downloads."""
+    """Own temporary source and candidate files until preparation returns."""
 
     def __init__(self, config: CompressorConfig | None = None) -> None:
-        """Initialize with config (defaults from config.py if None).
-
-        :param config: Temporary directory and delivery size limit.
-        """
+        """Select the temporary directory and maximum candidate size."""
         self._config: CompressorConfig = config or CompressorConfig()
 
     async def compress_if_needed(
-        self,
-        data: bytes,
-        filename: str,
+        self, data: bytes, filename: str, *, target_size: int | None = None
     ) -> CompressionResult:
-        """Compress file if >MAX_FILE_SIZE, raises FileTooLargeError if still too big.
-
-        :param bytes data: Raw file bytes
-        :param str filename: Original filename with extension
-        :return CompressionResult: Compression result with data and metadata
-        :raises FileTooLargeError: If compressed file still exceeds max_file_size
-        """
-        original_size = len(data)
-
-        if original_size <= self._config.max_file_size:
+        """Pass through a fitting original or return the measured encode outcome."""
+        limit = self._target_size(target_size)
+        suffix = Path(filename).suffix.lower()
+        if not data:
+            raise PreparationError(PreparationFailure.INVALID_MEDIA)
+        if len(data) <= limit:
             return CompressionResult(
                 data=data,
-                filename=filename,
+                filename=attachment_name(suffix),
                 was_compressed=False,
-                original_size=original_size,
-                final_size=original_size,
+                original_size=len(data),
+                final_size=len(data),
+                target_size=limit,
             )
+        async with self.staged_source(data, suffix) as source:
+            return await self.prepare_file(source, target_size=limit)
 
-        logger.info(
-            "File %s (%d bytes) exceeds limit, compressing...",
-            filename,
-            original_size,
+    def _target_size(self, target_size: int | None) -> int:
+        """Restrict the requested limit to the compressor's configured maximum."""
+        maximum = self._config.max_file_size
+        return maximum if target_size is None else min(maximum, target_size)
+
+    @asynccontextmanager
+    async def staged_source(self, data: bytes, suffix: str) -> AsyncGenerator[Path]:
+        """Own a unique source path for the duration of preparation and decisions."""
+        directory = self._config.temp_dir
+        await asyncio.to_thread(directory.mkdir, parents=True, exist_ok=True)
+        source = directory / (uuid.uuid4().hex + suffix)
+        await write_to_file_exclusive(source, data)
+        del data
+        try:
+            yield source
+        finally:
+            await self._discard(source)
+
+    async def prepare_file(
+        self, source: Path, *, target_size: int, gif_to_mp4: bool = False
+    ) -> CompressionResult:
+        """Read only a bounded, fitting result and always discard the owned encode."""
+        limit = self._target_size(target_size)
+        original_size = await get_file_size(source)
+        candidate = await encode_delivery_candidate(
+            source, limit, gif_to_mp4=gif_to_mp4
         )
-
-        temp_path = await self._write_temp_file(data, filename)
-        async with AsyncExitStack() as cleanup:
-            _ = cleanup.push_async_callback(self._cleanup_file, temp_path)
-            compressed_path = await self._compress_file(temp_path)
-            if compressed_path != temp_path:
-                _ = cleanup.push_async_callback(self._cleanup_file, compressed_path)
-            result_data = await self._read_file(compressed_path)
-            final_size = len(result_data)
-
-            if final_size > self._config.max_file_size:
-                raise FileTooLargeError(final_size, self._config.max_file_size)
-
-            logger.info(
-                "Compressed %s: %d -> %d bytes (%.1f%% reduction)",
-                filename,
-                original_size,
-                final_size,
-                (1 - final_size / original_size) * 100,
-            )
-
+        try:
+            final_size = await get_file_size(candidate)
+            payload = None
+            if final_size <= limit:
+                payload = await finish_owned_task(
+                    asyncio.create_task(asyncio.to_thread(self._read, candidate, limit))
+                )
+                final_size = len(payload)
+            if final_size == 0:
+                raise PreparationError(PreparationFailure.ENCODING_FAILED)
             return CompressionResult(
-                data=result_data,
-                filename=compressed_path.name,
+                data=payload if final_size <= limit else None,
+                filename=attachment_name(candidate.suffix.lower()),
                 was_compressed=True,
                 original_size=original_size,
                 final_size=final_size,
+                target_size=limit,
             )
+        finally:
+            if candidate != source:
+                await self._discard(candidate)
 
-    async def _write_temp_file(self, data: bytes, filename: str) -> Path:
-        """Write data to temporary file for compression processing.
+    @staticmethod
+    def _read(path: Path, limit: int) -> bytes:
+        """Read at most one byte beyond the delivery limit."""
+        with path.open("rb") as stream:
+            return stream.read(limit + 1)
 
-        :param bytes data: File data to write
-        :param str filename: Original filename for extension
-        :return Path: Path to written temp file
-        """
-        await asyncio.to_thread(
-            self._config.temp_dir.mkdir, parents=True, exist_ok=True
+    @staticmethod
+    async def _discard(path: Path) -> None:
+        """Finish removing owned paths even after repeated cancellation."""
+        await finish_owned_task(
+            asyncio.create_task(asyncio.to_thread(path.unlink, missing_ok=True))
         )
-        suffix = Path(filename).suffix
-        temp_name = f"{uuid.uuid4()}{suffix}"
-        temp_path = self._config.temp_dir / temp_name
-
-        await write_to_file_exclusive(temp_path, data)
-        return temp_path
-
-    async def _compress_file(self, path: Path) -> Path:
-        """Compress file based on type.
-
-        :param Path path: Path to file to compress
-        :return Path: Path to compressed file
-        :raises ValueError: If unsupported file type
-        """
-        suffix = path.suffix.lower()
-
-        if suffix in _IMAGE_EXTENSIONS:
-            return await compress_image(path, self._config.max_file_size)
-        if suffix in _VIDEO_EXTENSIONS:
-            return await compress_video(
-                path,
-                self._config.max_file_size,
-                encoding=VideoEncoding(container=suffix[1:]),
-            )
-
-        msg = f"Unsupported file type: {suffix}"
-        raise ValueError(msg)
-
-    async def _read_file(self, path: Path) -> bytes:
-        """Read file contents.
-
-        :param Path path: Path to file
-        :return bytes: File contents
-        """
-        async with aiofiles.open(path, "rb") as f:
-            return await f.read()
-
-    async def _cleanup_file(self, path: Path) -> None:
-        """Remove temp file if it exists.
-
-        :param Path path: Path to cleanup
-        """
-        await asyncio.to_thread(path.unlink, missing_ok=True)
-        logger.debug("Removed temp file: %s", path)

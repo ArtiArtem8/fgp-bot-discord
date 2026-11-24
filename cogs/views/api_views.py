@@ -12,6 +12,7 @@ import discord
 from discord import Interaction
 from discord.utils import escape_markdown
 
+from core.discord_interaction_utils import NO_MENTIONS
 from core.exceptions import APIError
 from core.models.enums import Category
 
@@ -219,19 +220,24 @@ class TagSearchView(discord.ui.View):
                 embed = self._build_embed()
                 self._populate_embed(embed, results)
                 _ = embed.set_footer(text=f"Page {self.page} | Use * for wildcards")
-                _ = await interaction.edit_original_response(embed=embed, view=self)
+                _ = await interaction.edit_original_response(
+                    content=None, embed=embed, view=self, allowed_mentions=NO_MENTIONS
+                )
         except (
             APIError,
             aiohttp.ClientError,
             TimeoutError,
             ValueError,
             discord.HTTPException,
-        ):
-            logger.exception("Error updating tag view")
+        ) as error:
+            logger.warning("Tag lookup failed (%s)", type(error).__name__)
             if revision == self._revision:
-                with contextlib.suppress(discord.HTTPException):
-                    await interaction.followup.send(
-                        "Failed to update tags.", ephemeral=True
+                with contextlib.suppress(discord.HTTPException, OSError):
+                    _ = await interaction.edit_original_response(
+                        content="Failed to update tags.",
+                        embed=None,
+                        view=None,
+                        allowed_mentions=NO_MENTIONS,
                     )
 
     def _build_embed(self) -> discord.Embed:

@@ -120,3 +120,13 @@ class DateRange(StrEnum):
     MONTH = "month"
     YEAR = "year"
     DECADE = "decade"
+
+
+class MediaChoice(StrEnum):
+    """Decisions available during media preparation."""
+
+    COMPRESS = "Try to Compress"
+    ANOTHER = "Try another result"
+    MP4 = "Convert to MP4"
+    KEEP = "Keep original"
+    CANCEL = "Cancel"

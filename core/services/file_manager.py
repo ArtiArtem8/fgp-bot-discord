@@ -5,7 +5,7 @@ import contextlib
 import logging
 import random
 import secrets
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,7 +14,13 @@ from weakref import WeakValueDictionary
 import discord
 
 from config import CATEGORY_MAP, CONVERTED_DIR, MAX_FILE_SIZE, MAX_UPLOAD_SIZE
-from core.exceptions import FileTooLargeError, NoReadyFileError
+from core.exceptions import (
+    FileTooLargeError,
+    InvalidCategoryError,
+    MediaError,
+    MediaFailure,
+    NoReadyFileError,
+)
 from core.models import FileRecord
 from core.repositories import FileRepository
 from core.services.file_variants import available_file_path
@@ -27,10 +33,13 @@ from utils import (
     touch_file_exclusive,
     write_to_file_exclusive,
 )
-from utils.compress_utils import VideoEncoding, compress_image, compress_video
+from utils.compress_utils import encode_delivery_candidate
+from utils.media.errors import PreparationError, PreparationFailure
 from utils.task_utils import finish_owned_task
 
 logger = logging.getLogger("FileManager")
+_FAILED_PREPARATION_TTL = 900
+_FAILED_PREPARATION_CAPACITY = 128
 
 
 class FileManager:
@@ -48,6 +57,7 @@ class FileManager:
         self._mutation_lock: asyncio.Lock = asyncio.Lock()
         self._file_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._pending_uploads: set[Path] = set()
+        self._oversized: OrderedDict[tuple[str, int], float] = OrderedDict()
 
     def _file_lock(self, file_hash: str) -> asyncio.Lock:
         """Share coordination for conversion, replacement and deletion of one file."""
@@ -256,7 +266,8 @@ class FileManager:
             max_size_bytes / 1024 / 1024,
         )
         for file_record in large_files:
-            _ = await self.compress_file_into_db(file_record)
+            with contextlib.suppress(FileTooLargeError, PreparationError):
+                _ = await self.compress_file_into_db(file_record)
 
     async def delete_original_file(self, file_record: FileRecord) -> None:
         """Delete the original file if a converted version exists.
@@ -285,15 +296,13 @@ class FileManager:
         :return FileRecord: The file record for the downloaded file
         :raises ValueError: If the category is invalid
         """
-        target_dir = None
-        for dir_path, cat in CATEGORY_MAP.items():
-            if cat == category:
-                target_dir = dir_path
-                break
+        target_dir = next(
+            (path for path, name in CATEGORY_MAP.items() if name == category), None
+        )
 
         if target_dir is None:
             msg = f"Invalid category: {category}"
-            raise ValueError(msg)
+            raise InvalidCategoryError(msg)
 
         if attachment.size > MAX_UPLOAD_SIZE:
             raise FileTooLargeError(attachment.size, MAX_UPLOAD_SIZE)
@@ -302,8 +311,13 @@ class FileManager:
         if not filename:
             filename = secrets.token_urlsafe(16)
 
-        async with asyncio.timeout(30):
-            data = await attachment.read()
+        try:
+            async with asyncio.timeout(30):
+                data = await attachment.read()
+        except TimeoutError as error:
+            raise MediaError(MediaFailure.DOWNLOAD_TIMEOUT) from error
+        except (discord.HTTPException, OSError) as error:
+            raise MediaError(MediaFailure.DOWNLOAD_FAILED) from error
         if len(data) > MAX_UPLOAD_SIZE:
             raise FileTooLargeError(len(data), MAX_UPLOAD_SIZE)
         task = asyncio.create_task(
@@ -337,54 +351,43 @@ class FileManager:
         self,
         record: FileRecord,
         target_size: int = MAX_FILE_SIZE,
-    ) -> FileRecord | None:
-        """Compress the file and return a new record for the compressed version.
-
-        :param FileRecord record: The file record to compress
-        :return: New record for the compressed file, or None if compression fails
-        :rtype: FileRecord | None
-        """
+        *,
+        gif_to_mp4: bool = False,
+    ) -> FileRecord:
+        """Return an owned, fitting conversion or raise a preparation failure."""
+        compressed_path = await encode_delivery_candidate(
+            record.file_path,
+            target_size,
+            output_dir=self.compression_dir,
+            gif_to_mp4=gif_to_mp4,
+        )
+        if compressed_path == record.file_path:
+            raise PreparationError(PreparationFailure.ENCODING_FAILED)
+        task = asyncio.create_task(
+            self._finish_compression(record, compressed_path, target_size)
+        )
         try:
-            suffix = record.file_path.suffix.lower()
-            logger.debug("Compressing file: %s", record.file_path)
-            if suffix in [".jpg", ".jpeg", ".png", ".gif"]:
-                compressed_path = await compress_image(
-                    record.file_path, target_size, output_dir=self.compression_dir
+            return await finish_owned_task(task)
+        except asyncio.CancelledError:
+            if not task.cancelled() and task.exception() is None:
+                await finish_owned_task(
+                    asyncio.create_task(self.try_unlink(task.result().file_path))
                 )
-            elif suffix in [".mp4", ".avi", ".mov", ".mkv", ".webm"]:
-                container = record.file_path.suffix[1:]
-                compressed_path = await compress_video(
-                    record.file_path,
-                    target_size,
-                    encoding=VideoEncoding(container=container),
-                    output_dir=self.compression_dir,
-                )
-            else:
-                logger.warning("Unsupported file type: %s", record.file_path)
-                return None
-
-            # Finishing owns a filesystem worker. Cancellation must wait for it
-            # before removing paths that the worker may still write or open.
-            task = asyncio.create_task(
-                self._finish_compression(record, compressed_path)
-            )
-            try:
-                return await finish_owned_task(task)
-            except asyncio.CancelledError:
-                if not task.cancelled() and task.exception() is None:
-                    await self.try_unlink(task.result().file_path)
-                raise
-
-        except (OSError, ValueError, RuntimeError):
-            logger.exception("Compression failed.")
-            return None
+            raise
 
     async def _finish_compression(
-        self, record: FileRecord, compressed_path: Path
+        self, record: FileRecord, compressed_path: Path, target_size: int
     ) -> FileRecord:
         """Own intermediate paths until complete metadata is ready for the caller."""
         async with contextlib.AsyncExitStack() as cleanup:
             _ = cleanup.push_async_callback(self.try_unlink, compressed_path)
+            size = await get_file_size(compressed_path)
+            if size <= 0:
+                raise PreparationError(PreparationFailure.ENCODING_FAILED)
+            if size > target_size:
+                raise FileTooLargeError(
+                    size, target_size, original_size=record.file_size
+                )
             converted_dir = CONVERTED_DIR / record.category
             await asyncio.to_thread(converted_dir.mkdir, parents=True, exist_ok=True)
             compressed_stem = f"{record.file_path.stem}_compressed"
@@ -422,6 +425,8 @@ class FileManager:
         self,
         guild_id: str,
         category: str,
+        *,
+        target_size: int = MAX_FILE_SIZE,
     ) -> FileRecord | None:
         """Retrieve an unsent file for the guild and category under the size limit.
 
@@ -431,26 +436,55 @@ class FileManager:
         :raises NoReadyFileError: Unsent records exist but could not be prepared.
         :rtype: FileRecord | None
         """
-        max_attempts = 4
-
         records = await self.db.get_unsent_files(guild_id, category)
         if not records:
             return None
         random.shuffle(records)
         for record in records:
-            if await available_file_path(record, MAX_FILE_SIZE) is not None:
+            if await available_file_path(record, target_size) is not None:
                 return record
-        for record in records[:max_attempts]:
-            converted = await self.compress_file_into_db(record)
-            if (
-                converted
-                and await available_file_path(converted, MAX_FILE_SIZE) is not None
-            ):
+        return await self._prepare_unsent(records, target_size)
+
+    async def _prepare_unsent(
+        self, records: list[FileRecord], target_size: int
+    ) -> FileRecord:
+        """Try a bounded number of uncached automatic conversions."""
+        max_attempts = 4
+        now = asyncio.get_running_loop().time()
+        candidates = [
+            record
+            for record in records
+            if self._oversized.get((record.file_hash, target_size), 0) <= now
+        ]
+        if not candidates:
+            msg = "The remaining unsent files exceeded the limit on recent attempts."
+            raise NoReadyFileError(0, budget_exhausted=False, detail=msg)
+        for record in candidates[:max_attempts]:
+            try:
+                converted = await self.compress_file_into_db(record, target_size)
+            except FileTooLargeError:
+                self._remember_oversized(record.file_hash, target_size)
+                continue
+            except PreparationError as error:
+                if error.reason is PreparationFailure.ENCODER_UNAVAILABLE:
+                    raise MediaError(PreparationFailure.ENCODER_UNAVAILABLE) from error
+                continue
+            if converted and await available_file_path(converted, target_size):
                 return converted
         raise NoReadyFileError(
-            min(len(records), max_attempts),
-            budget_exhausted=len(records) > max_attempts,
+            min(len(candidates), max_attempts),
+            budget_exhausted=len(candidates) > max_attempts,
         )
+
+    def _remember_oversized(self, file_hash: str, target_size: int) -> None:
+        """Bound automatic retries of a known size failure for the same source."""
+        key = (file_hash, target_size)
+        self._oversized[key] = (
+            asyncio.get_running_loop().time() + _FAILED_PREPARATION_TTL
+        )
+        self._oversized.move_to_end(key)
+        if len(self._oversized) > _FAILED_PREPARATION_CAPACITY:
+            _ = self._oversized.popitem(last=False)
 
     async def try_unlink(self, path: Path) -> None:
         """Attempt to delete the specified file path, logging any errors.
@@ -486,13 +520,20 @@ class FileManager:
 
     async def discard_pending_file(self, file_record: FileRecord) -> None:
         """Remove unpersisted upload files without deleting an existing duplicate."""
+        await finish_owned_task(
+            asyncio.create_task(self._discard_pending_upload(file_record))
+        )
+
+    async def _discard_pending_upload(self, file_record: FileRecord) -> None:
+        """Serialize cleanup with publication and check database references."""
         async with self._mutation_lock:
+            if file_record.file_path not in self._pending_uploads:
+                return
             for path in (file_record.file_path, file_record.converted_path):
                 if path is not None:
                     await self._discard_unreferenced(path)
-            if file_record.file_path in self._pending_uploads:
-                self._pending_uploads.discard(file_record.file_path)
-                await asyncio.to_thread(file_record.file_path.parent.rmdir)
+            await asyncio.to_thread(file_record.file_path.parent.rmdir)
+            self._pending_uploads.discard(file_record.file_path)
 
     async def delete_file_metadata(self, file_record: FileRecord) -> bool:
         """Remove metadata after any pending conversion publication has settled."""
@@ -601,30 +642,43 @@ class FileManager:
                 await asyncio.to_thread(staged.parent.rmdir)
         return record
 
-    async def compress_file_into_db(self, file_record: FileRecord) -> FileRecord | None:
+    async def compress_file_into_db(
+        self,
+        file_record: FileRecord,
+        target_size: int = MAX_FILE_SIZE,
+        *,
+        gif_to_mp4: bool = False,
+    ) -> FileRecord | None:
         """Repair/publish one conversion, coordinating all callers and deletion."""
         async with self._file_lock(file_record.file_hash):
             current = await self.db.get_file_record_by_hash(file_record.file_hash)
             if current is None:
                 return None
-            if await available_file_path(current, MAX_FILE_SIZE) is not None:
+            if await available_file_path(current, target_size) is not None:
                 return current
-            compressed = await self.compress_file(current)
-            if compressed is None:
-                return None
-            task = asyncio.create_task(self._publish_conversion(current, compressed))
+            compressed = await self.compress_file(
+                current, target_size, gif_to_mp4=gif_to_mp4
+            )
+            task = asyncio.create_task(
+                self._publish_conversion(current, compressed, target_size)
+            )
             return await finish_owned_task(task)
 
     async def _publish_conversion(
-        self, source: FileRecord, converted: FileRecord
+        self, source: FileRecord, converted: FileRecord, target_size: int
     ) -> FileRecord | None:
         """Retain ownership until the database confirms or rejects the new path."""
         try:
+            size = await get_file_size(converted.file_path)
+            if size > target_size:
+                raise FileTooLargeError(
+                    size, target_size, original_size=source.file_size
+                )
             result = await self.db.update_converted_file(
                 source.file_hash,
                 converted.file_path,
                 converted.file_hash,
-                converted.file_size,
+                size,
             )
         finally:
             await self._discard_unreferenced(converted.file_path)
