@@ -71,7 +71,7 @@ def quality_commands(lane: str = "regression") -> list[list[str]]:
                 "-m",
                 "pytest",
                 "-m",
-                "not benchmark",
+                "not benchmark and not native_media",
                 "--cov",
                 "--cov-report=term:skip-covered",
                 "--cov-report=xml:coverage.xml",

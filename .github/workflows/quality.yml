@@ -48,7 +48,7 @@ jobs:
           version: "0.11.18"
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
-      - run: uv run --locked pytest -m "not benchmark" --cov --cov-report=term:skip-covered
+      - run: uv run --locked pytest -m "not benchmark and not native_media" --cov --cov-report=term:skip-covered
 
   native-media:
     runs-on: ${{ matrix.os }}
@@ -63,9 +63,9 @@ jobs:
           version: "0.11.18"
           python-version: "3.12"
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg gifsicle
       - if: runner.os == 'Windows'
-        run: choco install ffmpeg --yes --no-progress
+        run: choco install ffmpeg gifsicle --yes --no-progress
       - run: uv sync --locked
-      - run: uv run --locked python -c "import shutil; assert shutil.which('ffmpeg') and shutil.which('ffprobe')"
+      - run: uv run --locked python -m tools.preflight
       - run: uv run --locked python tools/check_quality.py --lane media

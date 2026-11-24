@@ -46,7 +46,7 @@ def check_ffmpeg(executable: str) -> list[str]:
     encoders = tool_output([executable, "-hide_banner", "-encoders"]).split()
     issues = [
         f"ffmpeg encoder unavailable: {codec}"
-        for codec in ("libx264", "aac", "libvpx-vp9", "libopus")
+        for codec in ("libx264", "libx265", "aac", "libvpx-vp9", "libopus")
         if codec not in encoders
     ]
     muxers = tool_output([executable, "-hide_banner", "-muxers"]).split()
