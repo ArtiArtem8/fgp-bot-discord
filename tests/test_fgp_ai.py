@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
@@ -20,7 +21,7 @@ from cogs.fgp_ai.cog import FGPAICog
 from cogs.fgp_ai.context import GuildHistory, recent_context
 from cogs.fgp_ai.memory import DialogueMemory
 from cogs.fgp_ai.prompt import DEFAULT_SYSTEM_PROMPT
-from cogs.fgp_ai.provider import ChatClient, LLMMessage
+from cogs.fgp_ai.provider import ChatClient, LLMMessage, count_web_searches
 from cogs.fgp_ai.runtime_context import RequestClock, build_runtime_context
 from cogs.fgp_ai.settings import AISettings, ContextOptions, Provider
 from cogs.fgp_ai.text import CHUNK_SOFT_LIMIT, split_for_discord
@@ -288,8 +289,10 @@ async def test_chat_completion_contract(
     monkeypatch: pytest.MonkeyPatch,
     unused_tcp_port: int,
     backend: Provider,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The real HTTP boundary sends the right credentials and provider parameters."""
+    caplog.set_level(logging.INFO, logger="cogs.fgp_ai.provider")
     captured: list[tuple[str | None, JsonValue]] = []
     status = 200
 
@@ -325,6 +328,10 @@ async def test_chat_completion_contract(
     try:
         await web.TCPSite(runner, "127.0.0.1", unused_tcp_port).start()
         assert await client.complete(messages) == "answer"
+        if backend == "deepseek":
+            assert "web_search not used" in caplog.text
+        else:
+            assert "web_search" not in caplog.text
         assert len(captured) == 1
         authorization, payload = captured[0]
         assert isinstance(payload, dict)
@@ -345,6 +352,63 @@ async def test_chat_completion_contract(
     finally:
         await client.close()
         await runner.cleanup()
+
+
+def test_web_search_calls_are_counted() -> None:
+    """DeepSeek server tool calls are classified as web searches."""
+    raw = (
+        b'{"choices":[{"message":{"content":"answer","server_tool_calls":['
+        b'{"calls":[{"kind":"search"},{"kind":"image_search"},{"kind":"read_link"}]}'
+        b"]}}]}"
+    )
+    assert count_web_searches(raw) == 2
+    plain = b'{"choices":[{"message":{"content":"answer"}}]}'
+    assert count_web_searches(plain) == 0
+
+
+async def test_deepseek_logs_used_web_search(
+    *,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unused_tcp_port: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A DeepSeek reply with server-side searches logs that web search was used."""
+
+    async def reply(_request: web.Request) -> web.Response:
+        return web.json_response({"choices": [{"message": {"content": "answer"}}]})
+
+    app = web.Application()
+    _ = app.router.add_post("/chat", reply)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    monkeypatch.setattr(
+        provider, "DEEPSEEK_URL", f"http://127.0.0.1:{unused_tcp_port}/chat"
+    )
+
+    def fake_count(_raw: bytes) -> int:
+        return 1
+
+    monkeypatch.setattr(provider, "count_web_searches", fake_count)
+    settings = AISettings(
+        provider="deepseek",
+        model="model-name",
+        api_key="test-key",
+        prompt_file=tmp_path / "prompt.txt",
+        use_context=False,
+        context_options=ContextOptions(),
+        save_memory=False,
+        web_search=True,
+    )
+    client = ChatClient(settings)
+    caplog.set_level(logging.INFO, logger="cogs.fgp_ai.provider")
+    try:
+        await web.TCPSite(runner, "127.0.0.1", unused_tcp_port).start()
+        assert await client.complete([{"role": "user", "content": "hello"}]) == "answer"
+    finally:
+        await client.close()
+        await runner.cleanup()
+    assert "web_search used, searches=1" in caplog.text
 
 
 async def test_history_does_not_include_restricted_server_channels(

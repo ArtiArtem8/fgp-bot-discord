@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Literal, TypedDict
@@ -21,6 +22,10 @@ _MAX_REPLY_BYTES = 1024 * 1024
 _MAX_TOKENS = 3300
 _JSON = TypeAdapter[JsonValue](JsonValue)
 _THINK = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_SEARCH_KINDS = frozenset(
+    {"search", "deep_search", "image_search", "deep_image_search"}
+)
+_LOGGER = logging.getLogger(__name__)
 
 
 class TextPart(TypedDict):
@@ -65,6 +70,30 @@ def decode_reply(raw: bytes) -> str:
     raise ValueError(msg)
 
 
+def count_web_searches(raw: bytes) -> int:
+    """Count server-side web search calls in a DeepSeek reply."""
+    data = _JSON.validate_json(raw)
+    choices = data.get("choices") if isinstance(data, dict) else None
+    first = choices[0] if isinstance(choices, list) and choices else None
+    message = first.get("message") if isinstance(first, dict) else None
+    if not isinstance(message, dict):
+        return 0
+    steps = message.get("server_tool_calls")
+    if not isinstance(steps, list):
+        return 0
+    searches = 0
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        calls = step.get("calls")
+        if not isinstance(calls, list):
+            continue
+        for call in calls:
+            if isinstance(call, dict) and call.get("kind") in _SEARCH_KINDS:
+                searches += 1
+    return searches
+
+
 class ChatClient:
     """Own a shared HTTP session and bound concurrent model requests."""
 
@@ -99,7 +128,15 @@ class ChatClient:
                 if len(body) > _MAX_REPLY_BYTES:
                     msg = "Model response exceeds size limit"
                     raise ValueError(msg)
-        return decode_reply(bytes(body))
+        raw = bytes(body)
+        answer = decode_reply(raw)
+        if self._settings.provider == "deepseek" and self._settings.web_search:
+            searches = count_web_searches(raw)
+            if searches:
+                _LOGGER.info("FGP AI: web_search used, searches=%d", searches)
+            else:
+                _LOGGER.info("FGP AI: web_search not used")
+        return answer
 
     def _request(
         self, messages: Sequence[LLMMessage]
