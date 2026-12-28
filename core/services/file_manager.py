@@ -7,6 +7,7 @@ import random
 import secrets
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Sequence
+from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from pathlib import Path
 from weakref import WeakValueDictionary
@@ -427,16 +428,22 @@ class FileManager:
         category: str,
         *,
         target_size: int = MAX_FILE_SIZE,
+        excluded_hashes: AbstractSet[str] | None = None,
     ) -> FileRecord | None:
         """Retrieve an unsent file for the guild and category under the size limit.
 
         :param str guild_id: The guild ID
         :param str category: The category of the file
-        :return: A ready record, or None only when there are no unsent records.
+        :param excluded_hashes: Files to skip for this delivery attempt.
+        :return: A ready record, or None when no eligible unsent records remain.
         :raises NoReadyFileError: Unsent records exist but could not be prepared.
         :rtype: FileRecord | None
         """
         records = await self.db.get_unsent_files(guild_id, category)
+        if excluded_hashes is not None:
+            records = [
+                record for record in records if record.file_hash not in excluded_hashes
+            ]
         if not records:
             return None
         random.shuffle(records)

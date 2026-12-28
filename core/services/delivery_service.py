@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import timedelta
+from time import monotonic
 from typing import TYPE_CHECKING, Protocol, Unpack
 from weakref import WeakValueDictionary
 
@@ -20,6 +22,7 @@ from core.discord_interaction_utils import (
     PrivateResponseEdit,
     delivery_limit,
     edit_private_response,
+    run_with_expiry_notice,
     send_public_media,
     try_private_status,
 )
@@ -36,6 +39,8 @@ from core.services.file_variants import available_file_path
 from utils import get_file_size
 from utils.media.errors import PreparationError, PreparationFailure
 from utils.media.formats import MEDIA_SUFFIXES
+from utils.media.limits import ENCODING_DEADLINE
+from utils.task_utils import finish_owned_task
 
 if TYPE_CHECKING:
     import logging
@@ -45,6 +50,8 @@ if TYPE_CHECKING:
 
 _PRIVATE_CATEGORY = CATEGORY_MAP[PRIVATE_DIR]
 _MP4_WARNING = "\nMP4 can lose transparency and may play without looping."
+_UNCERTAIN_SECONDS = 120
+_MAX_UNCERTAIN_SENDS = 10_000
 
 
 class DecisionPanel(Protocol):
@@ -90,6 +97,9 @@ class LocalDeliveryService:
             WeakValueDictionary()
         )
         self._pending_usage: dict[tuple[str, str], str] = {}
+        self._uncertain_uploads: OrderedDict[tuple[str, str, str], float] = (
+            OrderedDict()
+        )
 
     @staticmethod
     def human_readable_size(size: float) -> str:
@@ -222,13 +232,34 @@ class LocalDeliveryService:
         return embed
 
     async def _get_random_file(
-        self, interaction: Interaction, guild_id: str, category: str, target_size: int
+        self,
+        interaction: Interaction,
+        key: tuple[str, str],
+        target_size: int,
     ) -> FileRecord | None:
         """Find or prepare an unsent file for the requested channel limit."""
+        guild_id, category = key
+        now = monotonic()
+        while (
+            self._uncertain_uploads
+            and next(iter(self._uncertain_uploads.values())) <= now
+        ):
+            _ = self._uncertain_uploads.popitem(last=False)
+        excluded = {
+            file_hash
+            for guild, kind, file_hash in self._uncertain_uploads
+            if (guild, kind) == key
+        }
         try:
-            async with asyncio.timeout(360):
-                record = await self._get_file_manager().fetch_unsent_file(
-                    guild_id, category, target_size=target_size
+            async with asyncio.timeout(ENCODING_DEADLINE + 60):
+                record = await run_with_expiry_notice(
+                    interaction,
+                    self._get_file_manager().fetch_unsent_file(
+                        guild_id,
+                        category,
+                        target_size=target_size,
+                        excluded_hashes=excluded or None,
+                    ),
                 )
         except NoReadyFileError as error:
             await self.try_status(interaction, str(error))
@@ -256,7 +287,12 @@ class LocalDeliveryService:
             await self.try_status(interaction, MEDIA_FAILURE_TEXT[reason])
             return None
         if record is None:
-            await self.try_status(interaction, f"No {category} available")
+            text = (
+                MEDIA_FAILURE_TEXT[MediaFailure.DELIVERY_UNKNOWN]
+                if excluded
+                else f"No {category} available"
+            )
+            await self.try_status(interaction, text)
         return record
 
     async def send_file(
@@ -266,6 +302,7 @@ class LocalDeliveryService:
         file_name: str | None = None,
         *,
         nsfw: bool = False,
+        on_uncertain: Callable[[], None] | None = None,
     ) -> bool:
         """Send a ready file through the public channel and report refusal privately."""
         if file_path is None:
@@ -281,8 +318,18 @@ class LocalDeliveryService:
                 return False
             await self.try_status(interaction, "Sending file...")
             with contextlib.closing(discord.File(file_path, file_name)) as attachment:
-                _ = await send_public_media(interaction, attachment, nsfw=nsfw)
+                try:
+                    _ = await send_public_media(interaction, attachment, nsfw=nsfw)
+                except asyncio.CancelledError:
+                    if on_uncertain is not None:
+                        on_uncertain()
+                    raise
         except MediaError as error:
+            if (
+                error.reason is MediaFailure.DELIVERY_UNKNOWN
+                and on_uncertain is not None
+            ):
+                on_uncertain()
             log_operation_error(
                 self.logger,
                 f"Local upload {file_path.suffix} ({size} bytes)",
@@ -372,6 +419,8 @@ class LocalDeliveryService:
         interaction: Interaction,
         record: FileRecord,
         path: Path | None,
+        *,
+        on_uncertain: Callable[[], None] | None = None,
     ) -> bool:
         """Send a record with the selected variant's extension and access policy."""
         filename = self.build_delivery_filename(record, path) if path else None
@@ -380,6 +429,7 @@ class LocalDeliveryService:
             path,
             filename,
             nsfw=record.category == _PRIVATE_CATEGORY,
+            on_uncertain=on_uncertain,
         )
 
     async def _prepare_existing(
@@ -414,7 +464,10 @@ class LocalDeliveryService:
         limit = delivery_limit(interaction)
         try:
             await self.try_status(interaction, "Compressing file...")
-            return await self._get_file_manager().compress_file_into_db(record, limit)
+            return await run_with_expiry_notice(
+                interaction,
+                self._get_file_manager().compress_file_into_db(record, limit),
+            )
         except (FileTooLargeError, PreparationError) as error:
             if (
                 isinstance(error, FileTooLargeError)
@@ -444,8 +497,11 @@ class LocalDeliveryService:
             return None
         await self.try_status(interaction, "Preparing an MP4...")
         try:
-            return await self._get_file_manager().compress_file_into_db(
-                record, delivery_limit(interaction), gif_to_mp4=True
+            return await run_with_expiry_notice(
+                interaction,
+                self._get_file_manager().compress_file_into_db(
+                    record, delivery_limit(interaction), gif_to_mp4=True
+                ),
             )
         except (PreparationError, FileTooLargeError) as error:
             await self.try_status(interaction, self._preparation_failure(error))
@@ -467,23 +523,41 @@ class LocalDeliveryService:
         limit = delivery_limit(interaction)
         async with lock:
             await self._flush_pending_usage(key)
-            record = await self._get_random_file(
-                interaction, guild_id, content_type, limit
-            )
+            record = await self._get_random_file(interaction, key, limit)
             if record is None:
                 return
             path = await available_file_path(record, limit)
-            if not await self._send_record(interaction, record, path):
+            file_hash = record.file_hash
+            if not await self._send_record(
+                interaction,
+                record,
+                path,
+                on_uncertain=lambda: self._mark_uncertain(key, file_hash),
+            ):
                 return
-            self._pending_usage[key] = record.file_hash
+            self._pending_usage[key] = file_hash
             await self._flush_pending_usage(key)
         await self.try_status(interaction, "File sent!")
+
+    def _mark_uncertain(self, key: tuple[str, str], file_hash: str) -> None:
+        """Temporarily skip a file whose Discord receipt was lost."""
+        upload_key = (*key, file_hash)
+        self._uncertain_uploads[upload_key] = monotonic() + _UNCERTAIN_SECONDS
+        self._uncertain_uploads.move_to_end(upload_key)
+        if len(self._uncertain_uploads) > _MAX_UNCERTAIN_SENDS:
+            _ = self._uncertain_uploads.popitem(last=False)
 
     async def _flush_pending_usage(self, key: tuple[str, str]) -> None:
         """Retain pending accounting until persistence confirms the update."""
         if (file_hash := self._pending_usage.get(key)) is not None:
-            await self._get_file_manager().increment_send_count(file_hash, key[0])
-            del self._pending_usage[key]
+            await finish_owned_task(
+                asyncio.create_task(self._persist_usage(key, file_hash))
+            )
+
+    async def _persist_usage(self, key: tuple[str, str], file_hash: str) -> None:
+        """Finish both the database write and removal from pending accounting."""
+        await self._get_file_manager().increment_send_count(file_hash, key[0])
+        del self._pending_usage[key]
 
     async def add_file_flow(
         self,

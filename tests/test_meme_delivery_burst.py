@@ -5,6 +5,7 @@ import hashlib
 from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
@@ -116,6 +117,121 @@ async def seed_memes(database: FileRepository, directory: Path, count: int) -> s
             )
         )
     return hashes
+
+
+async def test_cancel_after_commit_does_not_repeat_usage_write(
+    *, database: FileRepository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A committed send remains counted once when its command is cancelled."""
+    _ = await seed_memes(database, tmp_path, 1)
+    cog = LocalCog(double(FGPBot, file_manager=FileManager(database), emojis=[]))
+    first, second = InteractionHarness(), InteractionHarness()
+    connection = database.database.conn
+    commit = connection.commit
+    committed = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def commit_then_pause() -> None:
+        await commit()
+        committed.set()
+        _ = await resume.wait()
+
+    async with asyncio.timeout(5):
+        with monkeypatch.context() as patch:
+            patch.setattr(connection, "commit", commit_then_pause)
+            async with asyncio.TaskGroup() as tasks:
+                request = tasks.create_task(
+                    invoke(LocalCog.meme, cog, first.interaction)
+                )
+                try:
+                    _ = await committed.wait()
+                    _ = request.cancel()
+                finally:
+                    resume.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+        await invoke(LocalCog.meme, cog, second.interaction)
+
+    first.channel_send.assert_awaited_once()
+    second.channel_send.assert_not_awaited()
+    async with database.database.read_cursor() as cursor:
+        _ = await cursor.execute("SELECT send_count FROM guild_file_usage")
+        assert [row[0] for row in await cursor.fetchall()] == [1]
+
+
+async def test_random_local_delivery_records_success_after_token_expiry(
+    *, database: FileRepository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The acknowledged local request finishes and counts one late attachment."""
+    _ = await seed_memes(database, tmp_path, 1)
+    cog = LocalCog(double(FGPBot, file_manager=FileManager(database), emojis=[]))
+    harness = InteractionHarness()
+    interaction = harness.interaction
+    fresh_channel = double(
+        discord.TextChannel,
+        id=456,
+        permissions_for=Mock(return_value=discord.Permissions.all()),
+        send=harness.channel_send,
+    )
+    fetch = AsyncMock(return_value=fresh_channel)
+    monkeypatch.setattr(
+        interaction, "client", double(discord.Client, fetch_channel=fetch)
+    )
+    monkeypatch.setattr(
+        interaction,
+        "guild",
+        double(discord.Guild, me=double(discord.Member), filesize_limit=2**20),
+    )
+
+    async def expire_during_progress(**_fields: object) -> None:
+        monkeypatch.setattr(interaction, "is_expired", lambda: True)
+
+    harness.edit_original.side_effect = expire_during_progress
+    await invoke(LocalCog.meme, cog, interaction)
+
+    fetch.assert_awaited_once_with(456)
+    harness.channel_send.assert_awaited_once()
+    harness.edit_original.assert_awaited_once()
+    harness.followup.assert_not_awaited()
+    async with database.database.read_cursor() as cursor:
+        _ = await cursor.execute("SELECT send_count FROM guild_file_usage")
+        assert [row[0] for row in await cursor.fetchall()] == [1]
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_uncertain_local_upload_blocks_repeat_until_expiry(
+    *,
+    database: FileRepository,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancelled: bool,
+) -> None:
+    """A lost receipt blocks random repeats without counting a send."""
+    _ = await seed_memes(database, tmp_path, 1)
+    cog = LocalCog(double(FGPBot, file_manager=FileManager(database), emojis=[]))
+    first, second, other_guild = (InteractionHarness() for _ in range(3))
+    other_guild.interaction.guild_id = 701
+    now = 1000.0
+    monkeypatch.setattr(
+        "core.services.delivery_service.monotonic", lambda: now, raising=False
+    )
+    if cancelled:
+        first.channel_send.side_effect = asyncio.CancelledError
+        with pytest.raises(asyncio.CancelledError):
+            await invoke(LocalCog.meme, cog, first.interaction)
+    else:
+        first.channel_send.side_effect = TimeoutError
+        await invoke(LocalCog.meme, cog, first.interaction)
+
+    first.channel_send.assert_awaited_once()
+    await invoke(LocalCog.meme, cog, second.interaction)
+    second.channel_send.assert_not_awaited()
+    assert await database.get_unsent_files(str(first.interaction.guild_id), "meme")
+    await invoke(LocalCog.meme, cog, other_guild.interaction)
+    other_guild.channel_send.assert_awaited_once()
+    now += 120
+    await invoke(LocalCog.meme, cog, second.interaction)
+    second.channel_send.assert_awaited_once()
 
 
 async def test_concurrent_usage_writes_keep_counts_separate(

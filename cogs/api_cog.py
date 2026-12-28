@@ -27,6 +27,7 @@ from core.discord_interaction_utils import (
     get_random_static_emoji,
     log_command_invocation,
     nsfw_context_error,
+    run_with_expiry_notice,
     send_public_media,
     try_private_status,
 )
@@ -48,6 +49,7 @@ from core.models.enums import (
 from core.services.recent_media import RecentMedia
 from utils.media.errors import PreparationError, PreparationFailure
 from utils.media.formats import MEDIA_SUFFIXES
+from utils.media.limits import MEDIA_PREPARATION_DEADLINE
 from utils.task_utils import cancel_owned_tasks
 
 if TYPE_CHECKING:
@@ -59,7 +61,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _MAX_REQUESTS = 4
 _MAX_CANDIDATES = 3
-_REQUEST_TIMEOUT = 540
 
 
 class ApiCog(commands.Cog):
@@ -189,13 +190,13 @@ class ApiCog(commands.Cog):
     ) -> None:
         """Drive the private panel within one fixed request deadline."""
         try:
-            async with asyncio.timeout(_REQUEST_TIMEOUT) as preparation_deadline:
-                await self._progress(interaction, "Searching for posts...")
+            async with asyncio.timeout(
+                MEDIA_PREPARATION_DEADLINE
+            ) as preparation_deadline:
+                await self._status(interaction, "Searching for posts...")
                 posts = await self.bot.api_client.get_content(content_params=params)
                 if not posts:
-                    await self._finish_status(
-                        interaction, "No downloadable posts found"
-                    )
+                    await self._status(interaction, "No downloadable posts found")
                     return
                 await self._deliver_random_post(
                     interaction, posts, preparation_deadline
@@ -203,9 +204,9 @@ class ApiCog(commands.Cog):
         except MediaError as error:
             logger.warning("/e request ended (%s)", error.reason.value)
             if error.reason is not MediaFailure.INTERACTION_EXPIRED:
-                await self._finish_status(interaction, MEDIA_FAILURE_TEXT[error.reason])
+                await self._status(interaction, MEDIA_FAILURE_TEXT[error.reason])
         except TimeoutError:
-            await self._finish_status(interaction, "The media request timed out.")
+            await self._status(interaction, "The media request timed out.")
         except (APIError, aiohttp.ClientError) as error:
             log_operation_error(logger, "/e media request", error, unexpected=False)
             text = (
@@ -213,22 +214,16 @@ class ApiCog(commands.Cog):
                 if isinstance(error, APIError)
                 else "Connection Error, try again later"
             )
-            await self._finish_status(interaction, text)
+            await self._status(interaction, text)
         except OSError as error:
             log_operation_error(logger, "/e media storage", error, unexpected=False)
-            await self._finish_status(
+            await self._status(
                 interaction, MEDIA_FAILURE_TEXT[MediaFailure.STORAGE_ERROR]
             )
 
-    async def _finish_status(self, interaction: Interaction, content: str) -> None:
-        """Treat a final private edit as best effort after the outcome is known."""
+    async def _status(self, interaction: Interaction, content: str) -> None:
+        """Update the private panel while it remains available."""
         await try_private_status(interaction, self._with_emoji(interaction, content))
-
-    async def _progress(self, interaction: Interaction, content: str) -> None:
-        """Proceed after transient status failures while the interaction is active."""
-        await try_private_status(
-            interaction, self._with_emoji(interaction, content), require_active=True
-        )
 
     async def _deliver_random_post(
         self,
@@ -261,7 +256,7 @@ class ApiCog(commands.Cog):
                     continue
                 if result is None:
                     return
-                await self._progress(interaction, "Sending media...")
+                await self._status(interaction, "Sending media...")
                 # Keep the upload deadline distinct from the preparation deadline.
                 preparation_deadline.reschedule(None)
                 message = await self._upload_candidate(
@@ -292,7 +287,7 @@ class ApiCog(commands.Cog):
             )
         else:
             text = "All returned files were already sent here. Try different tags."
-        await self._finish_status(interaction, text)
+        await self._status(interaction, text)
 
     async def _upload_candidate(
         self,
@@ -343,9 +338,11 @@ class ApiCog(commands.Cog):
         self, interaction: Interaction, post: MediaContent, *, can_retry: bool
     ) -> PreparedAttachment | Literal[MediaChoice.ANOTHER] | None:
         """Download and prepare one candidate, staging large files for decisions."""
-        await self._progress(interaction, "Downloading media...")
+        await self._status(interaction, "Downloading media...")
         try:
-            data = await self.bot.api_client.download_file(post.file.url)
+            data = await run_with_expiry_notice(
+                interaction, self.bot.api_client.download_file(post.file.url)
+            )
         except MediaError as error:
             if error.reason not in (
                 MediaFailure.DOWNLOAD_LIMIT_EXCEEDED,
@@ -370,14 +367,14 @@ class ApiCog(commands.Cog):
                 data, suffix if suffix in MEDIA_SUFFIXES else ".bin"
             )
         sizes = f"{len(data) / 2**20:.1f} MiB, limit {limit / 2**20:.1f} MiB"
-        await self._progress(interaction, f"Compressing media... ({sizes})")
+        await self._status(interaction, f"Compressing media... ({sizes})")
         async with self._compressor.staged_source(data, suffix) as source:
             del data
             result = await self._prepare_candidate(
                 interaction, source, can_retry=can_retry
             )
             if result is MediaChoice.MP4:
-                await self._progress(interaction, "Preparing an MP4...")
+                await self._status(interaction, "Preparing an MP4...")
                 result = await self._prepare_candidate(
                     interaction, source, can_retry=can_retry, gif_to_mp4=True
                 )
@@ -395,8 +392,11 @@ class ApiCog(commands.Cog):
         can_convert = False
         limit = delivery_limit(interaction)
         try:
-            return await self._compressor.prepare_file(
-                source, target_size=limit, gif_to_mp4=gif_to_mp4
+            return await run_with_expiry_notice(
+                interaction,
+                self._compressor.prepare_file(
+                    source, target_size=limit, gif_to_mp4=gif_to_mp4
+                ),
             )
         except FileTooLargeError as error:
             original_size = (
@@ -444,7 +444,7 @@ class ApiCog(commands.Cog):
             choices.append(MediaChoice.MP4)
             content += "\nMP4 can lose transparency and may play without looping."
         if not choices:
-            await self._finish_status(interaction, content)
+            await self._status(interaction, content)
             return None
         view = DecisionView(interaction.user.id, *choices, MediaChoice.CANCEL)
         try:
@@ -452,12 +452,16 @@ class ApiCog(commands.Cog):
                 interaction, content=self._with_emoji(interaction, content), view=view
             )
             _ = await view.wait()
+        except MediaError as error:
+            if error.reason is MediaFailure.INTERACTION_EXPIRED and can_retry:
+                return MediaChoice.ANOTHER
+            raise
         finally:
             view.stop()
         if view.choice is None:
-            await self._finish_status(interaction, "The media decision expired.")
+            await self._status(interaction, "The media decision expired.")
         elif view.choice is MediaChoice.CANCEL:
-            await self._finish_status(interaction, "The operation was cancelled.")
+            await self._status(interaction, "The operation was cancelled.")
         return view.choice
 
     async def _show_success(
@@ -472,7 +476,7 @@ class ApiCog(commands.Cog):
         url = self.bot.api_client.canonical_post_url(post.content_id)
         if url is not None:
             text += f"\n-# [Original post](<{url}>)"
-        await self._finish_status(interaction, text)
+        await self._status(interaction, text)
 
     @app_commands.command(name="t", description="Search tags", nsfw=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=False)
@@ -493,7 +497,11 @@ class ApiCog(commands.Cog):
             return
 
         await defer_private(interaction)
-        await self._progress(interaction, "Searching for tags...")
+        await try_private_status(
+            interaction,
+            self._with_emoji(interaction, "Searching for tags..."),
+            require_active=True,
+        )
 
         view = TagSearchView(
             api_client=self.bot.api_client,
@@ -545,15 +553,15 @@ class ApiCog(commands.Cog):
             log_operation_error(
                 logger, f"Post Info lookup for post {post_id}", error, unexpected=False
             )
-            await self._finish_status(
+            await self._status(
                 interaction, "Post information is temporarily unavailable."
             )
             return
         if post is None:
-            await self._finish_status(interaction, "The source post is unavailable.")
+            await self._status(interaction, "The source post is unavailable.")
             return
         if (error := nsfw_context_error(interaction)) is not None:
-            await self._finish_status(interaction, error)
+            await self._status(interaction, error)
             return
         url = self.bot.api_client.canonical_post_url(post_id)
         await edit_private_response(interaction, embed=post_info_embed(post, url))

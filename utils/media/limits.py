@@ -6,7 +6,8 @@ from contextlib import asynccontextmanager
 from weakref import WeakValueDictionary
 
 ENCODER_CONCURRENCY = 2
-ENCODING_DEADLINE = 300.0
+ENCODING_DEADLINE = 3_600.0
+MEDIA_PREPARATION_DEADLINE = ENCODING_DEADLINE + 540.0
 # Once a caller waits on a semaphore, the semaphore keeps a reference to its loop.
 _SLOTS: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
     WeakValueDictionary()

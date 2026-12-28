@@ -233,9 +233,14 @@ async def test_concurrent_random_requests_select_distinct_files(
     second_started = asyncio.Event()
 
     async def fetch(
-        _guild: str, _category: str, *, target_size: int
+        _guild: str,
+        _category: str,
+        *,
+        target_size: int,
+        excluded_hashes: set[str] | None,
     ) -> FileRecord | None:
         assert target_size == MAX_FILE_SIZE
+        assert excluded_hashes is None
         return next(
             (record for record in records if record.file_hash not in sent), None
         )

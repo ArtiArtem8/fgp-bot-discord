@@ -38,6 +38,7 @@ from core.exceptions import (
     MediaFailure,
 )
 from core.services.delivery_service import LocalDeliveryService
+from utils.media.limits import MEDIA_PREPARATION_DEADLINE
 from utils.task_utils import cancel_owned_tasks
 
 if TYPE_CHECKING:
@@ -164,7 +165,7 @@ class LocalCog(commands.Cog):
             self._active_choices.add(actor_id)
         try:
             await defer_private(interaction)
-            async with asyncio.timeout(540):
+            async with asyncio.timeout(MEDIA_PREPARATION_DEADLINE):
                 await self._select_local_file(interaction, identifier, category)
         except TimeoutError:
             await try_private_status(interaction, "The media request timed out.")
@@ -177,9 +178,7 @@ class LocalCog(commands.Cog):
         self, interaction: Interaction, identifier: str, category: str
     ) -> None:
         """Refresh the panel if possible, then start the selected delivery flow."""
-        await self.delivery.try_status(
-            interaction, f"Searching for {category}...", require_active=True
-        )
+        await self.delivery.try_status(interaction, f"Searching for {category}...")
         if identifier:
             await self.delivery.send_file_by_identifier(
                 interaction, identifier, category, view_factory=DecisionView
@@ -225,7 +224,7 @@ class LocalCog(commands.Cog):
             await try_private_status(
                 interaction, "Downloading file...", require_active=True
             )
-            async with asyncio.timeout(540):
+            async with asyncio.timeout(MEDIA_PREPARATION_DEADLINE):
                 await self._add_downloaded_file(interaction, file, category)
         except InvalidCategoryError:
             await try_private_status(interaction, f"Invalid category {category}")

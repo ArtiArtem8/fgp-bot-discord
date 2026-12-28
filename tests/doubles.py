@@ -1,6 +1,7 @@
 """Typed handles for mocked Discord boundaries; assertions use explicit mocks."""
 
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Protocol
 from unittest.mock import AsyncMock, MagicMock
 
@@ -113,6 +114,7 @@ class InteractionHarness:
             edit_original_response=self.edit_original,
             command=None,
             is_expired=lambda: False,
+            expires_at=discord.utils.utcnow() + timedelta(minutes=15),
             filesize_limit=10 * 2**20,
             original_response=AsyncMock(return_value=message),
         )

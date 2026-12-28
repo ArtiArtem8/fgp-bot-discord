@@ -371,8 +371,10 @@ async def test_interrupted_accounting_is_reconciled_before_another_delivery(
     monkeypatch.setattr(
         manager.db, "increment_send_count", AsyncMock(side_effect=error("interrupted"))
     )
-    with pytest.raises(error, match="interrupted"):
+    with pytest.raises(error) as failure:
         await service.send_random_file(first.interaction, "meme")
+    if not cancelled:
+        assert str(failure.value) == "interrupted"
     first.channel_send.assert_awaited_once()
     monkeypatch.setattr(manager.db, "increment_send_count", persist)
     await service.send_random_file(second.interaction, "meme")

@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import secrets
-from collections.abc import Sequence
+from collections.abc import Coroutine, Sequence
 from http import HTTPStatus
 from typing import TypedDict, Unpack
 
@@ -15,11 +15,14 @@ from discord import Interaction, app_commands
 from config import MAX_FILE_SIZE
 from core.diagnostics import log_operation_error
 from core.exceptions import MEDIA_FAILURE_TEXT, MediaError, MediaFailure
+from utils.task_utils import cancel_owned_tasks
 
 error_logger = logging.getLogger(__name__)
 NO_MENTIONS = discord.AllowedMentions.none()
 _PRIVATE_DEFER = "fgp_private_defer"
 _EXPIRED_MARKER = "fgp_expired_token"
+_EXPIRY_NOTICE_SECONDS = 20
+_EXPIRY_NOTICE = "Статус истекает. Файл готовится."
 _UNKNOWN_TOKEN_CODES = {10015, 10062, 50027}
 _GUILD_MEDIA_CHANNELS = (
     discord.TextChannel,
@@ -76,6 +79,8 @@ async def try_private_status(
     interaction: Interaction, content: str, *, require_active: bool = False
 ) -> None:
     """Make a best-effort edit without treating a status failure as a send failure."""
+    if not require_active and _token_expired(interaction):
+        return
     try:
         await edit_private_response(interaction, content=content, view=None)
     except MediaError as error:
@@ -87,6 +92,27 @@ async def try_private_status(
             error,
             unexpected=False,
         )
+
+
+async def run_with_expiry_notice[T](
+    interaction: Interaction, work: Coroutine[object, object, T]
+) -> T:
+    """Keep the expiry notice scoped to work that owns the private panel."""
+    if interaction.extras.get(_PRIVATE_DEFER) is not True or _token_expired(
+        interaction
+    ):
+        return await work
+
+    async def warn() -> None:
+        remaining = (interaction.expires_at - discord.utils.utcnow()).total_seconds()
+        await asyncio.sleep(max(0, remaining - _EXPIRY_NOTICE_SECONDS))
+        await try_private_status(interaction, _EXPIRY_NOTICE)
+
+    notice = asyncio.create_task(warn())
+    try:
+        return await work
+    finally:
+        await cancel_owned_tasks((notice,))
 
 
 def delivery_limit(interaction: Interaction) -> int:
@@ -106,14 +132,15 @@ async def send_public_media(
 ) -> discord.Message:
     """Send one attachment, returning Discord's confirmed message receipt."""
     channel = interaction.channel
-    if _token_expired(interaction):
-        raise MediaError(MediaFailure.INTERACTION_EXPIRED)
+    late_delivery = _token_expired(interaction)
+    if late_delivery:
+        channel = await _late_delivery_channel(interaction, nsfw=nsfw)
     if not isinstance(channel, discord.abc.Messageable) or (
-        nsfw and nsfw_context_error(interaction) is not None
+        nsfw and _nsfw_channel_error(channel) is not None
     ):
         raise MediaError(MediaFailure.DELIVERY_FORBIDDEN)
     if not isinstance(channel, discord.DMChannel) and not _can_send_in_guild(
-        interaction
+        interaction, channel, require_current_member=late_delivery
     ):
         raise MediaError(MediaFailure.DELIVERY_FORBIDDEN)
     try:
@@ -136,9 +163,39 @@ async def send_public_media(
         raise MediaError(MediaFailure.DELIVERY_UNKNOWN) from error
 
 
+async def _late_delivery_channel(
+    interaction: Interaction, *, nsfw: bool
+) -> discord.abc.GuildChannel | discord.abc.PrivateChannel | discord.Thread:
+    """Resolve the same destination after an acknowledged response has expired."""
+    channel_id = interaction.channel_id
+    if interaction.extras.get(_PRIVATE_DEFER) is not True or channel_id is None:
+        raise MediaError(MediaFailure.INTERACTION_EXPIRED)
+    try:
+        async with asyncio.timeout(10):
+            channel = await interaction.client.fetch_channel(channel_id)
+            if nsfw and isinstance(channel, discord.Thread):
+                parent = await interaction.client.fetch_channel(channel.parent_id)
+                if (
+                    not isinstance(parent, (discord.TextChannel, discord.ForumChannel))
+                    or not parent.is_nsfw()
+                ):
+                    raise MediaError(MediaFailure.DELIVERY_FORBIDDEN)
+    except (discord.Forbidden, discord.NotFound) as error:
+        raise MediaError(MediaFailure.DELIVERY_FORBIDDEN) from error
+    except (discord.DiscordException, aiohttp.ClientError, OSError) as error:
+        raise MediaError(MediaFailure.DELIVERY_FAILED) from error
+    if channel.id != channel_id:
+        raise MediaError(MediaFailure.DELIVERY_FORBIDDEN)
+    return channel
+
+
 def nsfw_context_error(interaction: Interaction) -> str | None:
     """Explain why a channel cannot receive restricted media."""
-    channel = interaction.channel
+    return _nsfw_channel_error(interaction.channel)
+
+
+def _nsfw_channel_error(channel: object) -> str | None:
+    """Check the age policy of the supplied channel or thread."""
     if isinstance(channel, discord.DMChannel):
         # Discord enforces 18+ and DM opt-in for the registered NSFW command.
         return None
@@ -149,15 +206,21 @@ def nsfw_context_error(interaction: Interaction) -> str | None:
     return "This command needs an age-restricted channel or a DM with the bot."
 
 
-def _can_send_in_guild(interaction: Interaction) -> bool:
+def _can_send_in_guild(
+    interaction: Interaction,
+    channel: discord.abc.Messageable,
+    *,
+    require_current_member: bool,
+) -> bool:
     """Require a bot installation and the current permissions to post attachments."""
-    channel = interaction.channel
     if not interaction.is_guild_integration() or not isinstance(
         channel, _GUILD_MEDIA_CHANNELS
     ):
         return False
     guild = interaction.guild
     member = guild.me if guild is not None else None
+    if require_current_member and member is None:
+        return False
     if isinstance(channel, discord.Thread) and channel.parent is None:
         return False
     permissions = (
