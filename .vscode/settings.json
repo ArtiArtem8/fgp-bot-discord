@@ -3,7 +3,7 @@
     "workbench.colorCustomizations": {
         "titleBar.activeBackground": "#ae00ff"
     },
-    "ruff.lint.enable": true,
+    // "ruff.lint.enable": true,
     "explorer.fileNesting.enabled": true,
     "explorer.fileNesting.patterns": {
         "pyproject.toml": "uv.lock, .python-version, *.code-workspace, .gitignore",
@@ -15,12 +15,12 @@
         "**/*.venv": true,
         ".pytest_cache": true
     },
-    "[python]": {
-        "editor.codeActionsOnSave": {
-            "source.fixAll.ruff": "always",
-            "source.organizeImports.ruff": "explicit"
-        }
-    },
+    // "[python]": {
+    //     "editor.codeActionsOnSave": {
+    //         "source.fixAll.ruff": "always",
+    //         "source.organizeImports.ruff": "explicit"
+    //     }
+    // },
     "python.testing.pytestArgs": [
         "tests"
     ],
@@ -35,7 +35,9 @@
         "tagcount",
         "terminalreporter"
     ],
+    "python.languageServer": "None",
     "python.analysis.typeCheckingMode": "off",
-    "python.languageServer": "Pylance",
-    "basedpyright.disableLanguageServices": true
+    // "python.analysis.typeCheckingMode": "off",
+    // "python.languageServer": "Pylance",
+    // "basedpyright.disableLanguageServices": true
 }
