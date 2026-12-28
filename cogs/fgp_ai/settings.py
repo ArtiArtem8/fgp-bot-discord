@@ -48,6 +48,8 @@ class AISettings:
     use_context: bool
     context_options: ContextOptions
     save_memory: bool
+    web_search: bool = False
+    timezone: str | None = None
 
     @classmethod
     def from_env(cls) -> Self:
@@ -76,6 +78,7 @@ class AISettings:
             else DATA_DIR / "fgp_ai_prompt.txt"
         )
         use_context = _env_bool("RESHALO_CONTEXT_BY_DEFAULT", default=True)
+        timezone = os.getenv("FGP_AI_TIMEZONE", "").strip() or None
         return cls(
             provider=provider,
             model=model,
@@ -84,4 +87,6 @@ class AISettings:
             use_context=use_context,
             context_options=ContextOptions.from_env(context_default=use_context),
             save_memory=_env_bool("RESHALO_SAVE_MEMORY_BY_DEFAULT"),
+            web_search=_env_bool("FGP_AI_WEB_SEARCH", default=provider == "deepseek"),
+            timezone=timezone,
         )

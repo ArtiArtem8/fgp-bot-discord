@@ -15,12 +15,15 @@ from discord.ext import commands
 from .context import GuildHistory, recent_context
 from .prompt import SystemPrompt
 from .provider import ChatClient
+from .runtime_context import build_runtime_context, current_time, resolve_timezone
 from .text import split_for_discord
 from .triggers import TRIGGER_RE, parse_trigger_body
 from .views import ContextSettingsView
 from .vision import build_user_content, collect_image_data_urls
 
 if TYPE_CHECKING:
+    from datetime import tzinfo
+
     from .memory import DialogueMemory
     from .provider import LLMMessage
     from .settings import AISettings, ContextOptions
@@ -59,6 +62,7 @@ class FGPAICog(commands.Cog):
             WeakValueDictionary()
         )
         self._preferences: OrderedDict[tuple[int, int], ContextOptions] = OrderedDict()
+        self._timezone: tzinfo | None = resolve_timezone(settings.timezone)
 
     @override
     async def cog_unload(self) -> None:
@@ -200,8 +204,10 @@ class FGPAICog(commands.Cog):
     async def _model_messages(
         self, message: discord.Message, action: ChatAction, options: ContextOptions
     ) -> list[LLMMessage]:
+        prompt = await self._prompt.current()
+        runtime = build_runtime_context(message, now=current_time(self._timezone))
         messages: list[LLMMessage] = [
-            {"role": "system", "content": await self._prompt.current()}
+            {"role": "system", "content": f"{prompt}\n\n{runtime}"}
         ]
         if action["use_context"]:
             if options.channel or options.guild:

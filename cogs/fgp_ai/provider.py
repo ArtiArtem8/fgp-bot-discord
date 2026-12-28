@@ -113,6 +113,8 @@ class ChatClient:
             "stream": False,
         }
         if self._settings.provider == "deepseek":
+            if self._settings.web_search:
+                payload["tools"] = [{"type": "deepseek_web_search"}]
             payload.update(
                 model=self._settings.model,
                 temperature=1.2,

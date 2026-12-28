@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
@@ -21,6 +21,7 @@ from cogs.fgp_ai.context import GuildHistory, recent_context
 from cogs.fgp_ai.memory import DialogueMemory
 from cogs.fgp_ai.prompt import DEFAULT_SYSTEM_PROMPT
 from cogs.fgp_ai.provider import ChatClient, LLMMessage
+from cogs.fgp_ai.runtime_context import build_runtime_context
 from cogs.fgp_ai.settings import AISettings, ContextOptions, Provider
 from cogs.fgp_ai.text import CHUNK_SOFT_LIMIT, split_for_discord
 from cogs.fgp_ai.views import ContextSettingsView, ContextToggleButton
@@ -85,6 +86,7 @@ async def ai_fixture(
     monkeypatch.setenv("RESHALO_GUILD_CONTEXT", "false")
     monkeypatch.setenv("RESHALO_VISION_ENABLED", "true")
     monkeypatch.setenv("RESHALO_SAVE_MEMORY_BY_DEFAULT", "true")
+    monkeypatch.setenv("FGP_AI_WEB_SEARCH", "false")
     bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
     try:
         await extension.setup(bot)
@@ -106,6 +108,12 @@ def test_invalid_provider_configuration(*, monkeypatch: pytest.MonkeyPatch) -> N
         _ = AISettings.from_env()
 
 
+def _system_text(messages: Sequence[LLMMessage]) -> str:
+    content = messages[0]["content"]
+    assert isinstance(content, str)
+    return content
+
+
 async def test_next_discord_request_uses_edited_prompt(
     *, ai: FGPAICog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -120,24 +128,27 @@ async def test_next_discord_request_uses_edited_prompt(
     reply = Replies()
     prompt = tmp_path / "prompt.txt"
     await ai.on_message(_message("ФГП первый вопрос", reply))
-    assert requests[-1][0]["content"] == DEFAULT_SYSTEM_PROMPT
+    first = _system_text(requests[-1])
+    assert first.startswith(DEFAULT_SYSTEM_PROMPT)
+    assert "Сейчас:" in first
     _ = prompt.write_text("custom prompt", encoding="utf-8-sig")
     await ai.on_message(_message("ФГП следующий вопрос", reply))
-    assert requests[-1][0] == {"role": "system", "content": "custom prompt"}
+    assert requests[-1][0]["role"] == "system"
+    assert _system_text(requests[-1]).startswith("custom prompt")
     assert requests[-1][2] == {"role": "assistant", "content": "answer"}
 
     for invalid in (b" ", b"\xff", b"x" * (16 * 1024 + 1)):
         _ = prompt.write_bytes(invalid)
         await ai.on_message(_message("ФГП без контекста: проверка", reply))
-        assert requests[-1][0]["content"] == "custom prompt"
+        assert _system_text(requests[-1]).startswith("custom prompt")
         assert len(requests[-1]) == 2
 
     _ = prompt.write_text("fixed prompt", encoding="utf-8")
     await ai.on_message(_message("ФГП без контекста: повтор", reply))
-    assert requests[-1][0]["content"] == "fixed prompt"
+    assert _system_text(requests[-1]).startswith("fixed prompt")
     prompt.unlink()
     await ai.on_message(_message("ФГП без контекста: ещё вопрос", reply))
-    assert requests[-1][0]["content"] == "fixed prompt"
+    assert _system_text(requests[-1]).startswith("fixed prompt")
 
 
 async def test_text_commands_manage_persisted_dialogue(
@@ -307,6 +318,7 @@ async def test_chat_completion_contract(
         use_context=False,
         context_options=ContextOptions(),
         save_memory=False,
+        web_search=backend == "deepseek",
     )
     client = ChatClient(settings)
     messages: list[LLMMessage] = [{"role": "user", "content": "hello"}]
@@ -320,11 +332,13 @@ async def test_chat_completion_contract(
         if backend == "deepseek":
             assert authorization == "Bearer test-key"
             assert payload["thinking"] == {"type": "disabled"}
+            assert payload["tools"] == [{"type": "deepseek_web_search"}]
         else:
             assert authorization is None
             assert payload["extra_body"] == {
                 "chat_template_kwargs": {"enable_thinking": False}
             }
+            assert "tools" not in payload
         status = 503
         with pytest.raises(RuntimeError, match="503"):
             _ = await client.complete(messages)
@@ -439,3 +453,45 @@ def test_long_replies_split_at_sentence_boundaries() -> None:
     chunks = split_for_discord(f"{first} {second}")
     assert chunks == [first, second]
     assert all(len(chunk) <= CHUNK_SOFT_LIMIT for chunk in chunks)
+
+
+def test_runtime_context_states_time_and_place() -> None:
+    """The system prompt receives the request time, zone and Discord location."""
+    now = datetime(2026, 12, 28, 18, 34, 16, tzinfo=timezone(timedelta(hours=7)))
+    message = double(
+        discord.Message,
+        guild=double(discord.Guild, id=10, name="test"),
+        channel=double(discord.TextChannel, id=11, name="general"),
+        author=double(discord.User, id=7, display_name="tester"),
+        created_at=datetime(2026, 12, 28, 11, 30, 0, tzinfo=UTC),
+    )
+    text = build_runtime_context(message, now=now)
+    assert "28 декабря 2026" in text
+    assert "18:34:16" in text
+    assert "UTC+07:00" in text
+    assert "понедельник" in text
+    assert "18:30:00" in text
+    assert "сервер «test»" in text
+    assert "канал #general" in text
+    assert "Автор сообщения: tester" in text
+    assert "Ссылки давай редко" in text
+    assert "[короткая подпись](https://...)" in text
+
+
+def test_builtin_web_search_defaults_to_deepseek(
+    *, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DeepSeek enables its server-side web search by default; env can turn it off."""
+    monkeypatch.setenv("RESHALO_LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setenv("FGP_AI_PROMPT_FILE", "prompt.txt")
+    monkeypatch.delenv("FGP_AI_WEB_SEARCH", raising=False)
+    monkeypatch.delenv("FGP_AI_TIMEZONE", raising=False)
+    assert AISettings.from_env().web_search
+    monkeypatch.setenv("FGP_AI_WEB_SEARCH", "false")
+    assert not AISettings.from_env().web_search
+    monkeypatch.setenv("FGP_AI_TIMEZONE", "Asia/Krasnoyarsk")
+    assert AISettings.from_env().timezone == "Asia/Krasnoyarsk"
+    monkeypatch.setenv("RESHALO_LLM_PROVIDER", "kobold")
+    monkeypatch.delenv("FGP_AI_WEB_SEARCH", raising=False)
+    assert not AISettings.from_env().web_search

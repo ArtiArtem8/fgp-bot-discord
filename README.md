@@ -53,6 +53,18 @@ intent.
   `RESHALO_SAVE_MEMORY_BY_DEFAULT=true` to save new exchanges on disk. Existing
   `RESHALO_*_CONTEXT` and `RESHALO_VISION_ENABLED` settings still apply. Guild-wide
   context is off by default. Enabled sources are sent to the chosen provider.
+- Every request appends a service block with the current date, time, weekday,
+  UTC offset, server/channel/thread and message author, so the model can answer
+  time-sensitive questions. `FGP_AI_TIMEZONE` selects an IANA zone such as
+  `Asia/Krasnoyarsk`; without the `tzdata` package on Windows, or with an
+  unknown zone name, the bot keeps the host's local time.
+- With `RESHALO_LLM_PROVIDER=deepseek`, DeepSeek's server-side
+  `deepseek_web_search` tool is enabled by default: the service searches the
+  web and answers with citations (with thinking disabled). The bot does not
+  scrape search pages itself. Set `FGP_AI_WEB_SEARCH=false` to disable it. The
+  prompt asks the model to include at most 1-2 links and format them as Discord
+  markdown `[label](https://...)`. The `deepseek-v4-flash` and `deepseek-flash`
+  models accept the tool; other DeepSeek model names may not.
 
 ## Commands
 
