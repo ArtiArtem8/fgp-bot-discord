@@ -15,7 +15,7 @@ from discord.ext import commands
 from .context import GuildHistory, recent_context
 from .prompt import SystemPrompt
 from .provider import ChatClient
-from .runtime_context import RequestClock, build_runtime_context, resolve_clock
+from .runtime_context import build_runtime_context, resolve_clock
 from .text import split_for_discord
 from .triggers import TRIGGER_RE, parse_trigger_body
 from .views import ContextSettingsView
@@ -46,7 +46,6 @@ async def _send_reply(message: discord.Message, text: str) -> None:
         previous = await _reply(previous, chunk)
 
 
-# pylint: disable-next=too-many-instance-attributes
 class FGPAICog(commands.Cog):
     """Handle the existing FGP text commands and fill model context."""
 
@@ -61,7 +60,6 @@ class FGPAICog(commands.Cog):
             WeakValueDictionary()
         )
         self._preferences: OrderedDict[tuple[int, int], ContextOptions] = OrderedDict()
-        self._clock: RequestClock = resolve_clock(settings.timezone)
 
     @override
     async def cog_unload(self) -> None:
@@ -204,7 +202,8 @@ class FGPAICog(commands.Cog):
         self, message: discord.Message, action: ChatAction, options: ContextOptions
     ) -> list[LLMMessage]:
         prompt = await self._prompt.current()
-        runtime = build_runtime_context(message, clock=self._clock)
+        clock = resolve_clock(self._settings.timezone)
+        runtime = build_runtime_context(message, clock=clock)
         messages: list[LLMMessage] = [
             {"role": "system", "content": f"{prompt}\n\n{runtime}"}
         ]

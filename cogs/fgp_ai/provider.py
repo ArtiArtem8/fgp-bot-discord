@@ -95,7 +95,7 @@ class ChatClient:
         """Bind provider settings for the lifetime of the extension."""
         self._settings: AISettings = settings
         self._web_search_enabled: bool = (
-            settings.provider == "deepseek" and settings.web_search
+            settings.provider.name == "deepseek" and settings.web_search
         )
         self._slots: asyncio.Semaphore = asyncio.Semaphore(2)
         self._session: aiohttp.ClientSession = aiohttp.ClientSession(
@@ -117,7 +117,7 @@ class ChatClient:
             ) as response,
         ):
             if response.status != HTTPStatus.OK:
-                msg = f"{self._settings.provider} HTTP {response.status}"
+                msg = f"{self._settings.provider.name} HTTP {response.status}"
                 raise RuntimeError(msg)
             body = bytearray()
             async for chunk in response.content.iter_chunked(64 * 1024):
@@ -144,18 +144,18 @@ class ChatClient:
             "max_tokens": _MAX_TOKENS,
             "stream": False,
         }
-        if self._settings.provider == "deepseek":
+        if self._settings.provider.name == "deepseek":
             if self._web_search_enabled:
                 payload["tools"] = [{"type": "deepseek_web_search"}]
             payload.update(
-                model=self._settings.model,
+                model=self._settings.provider.model,
                 temperature=1.2,
                 thinking={"type": "disabled"},
             )
             return (
                 DEEPSEEK_URL,
                 payload,
-                {"Authorization": f"Bearer {self._settings.api_key}"},
+                {"Authorization": f"Bearer {self._settings.provider.api_key}"},
             )
         payload.update(
             temperature=1.5,

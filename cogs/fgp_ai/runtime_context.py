@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -59,6 +60,7 @@ def _zone_label(configured: str | None, moment: datetime) -> str:
     return "local"
 
 
+@cache
 def resolve_clock(name: str | None) -> RequestClock:
     """Resolve an IANA zone name or keep the host's local zone when absent."""
     if name is None or name == "":

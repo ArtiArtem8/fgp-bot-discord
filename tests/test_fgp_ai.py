@@ -23,7 +23,7 @@ from cogs.fgp_ai.memory import DialogueMemory
 from cogs.fgp_ai.prompt import DEFAULT_SYSTEM_PROMPT
 from cogs.fgp_ai.provider import ChatClient, LLMMessage, decode_reply
 from cogs.fgp_ai.runtime_context import RequestClock, build_runtime_context
-from cogs.fgp_ai.settings import AISettings, ContextOptions, Provider
+from cogs.fgp_ai.settings import AISettings, ContextOptions, Provider, ProviderConfig
 from cogs.fgp_ai.text import CHUNK_SOFT_LIMIT, split_for_discord
 from cogs.fgp_ai.views import ContextSettingsView, ContextToggleButton
 from cogs.fgp_ai.vision import (
@@ -314,9 +314,7 @@ async def test_chat_completion_contract(
         f"http://127.0.0.1:{unused_tcp_port}/chat",
     )
     settings = AISettings(
-        provider=backend,
-        model="model-name",
-        api_key="test-key",
+        provider=ProviderConfig(name=backend, model="model-name", api_key="test-key"),
         prompt_file=tmp_path / "prompt.txt",
         use_context=False,
         context_options=ContextOptions(),
@@ -399,9 +397,9 @@ async def test_deepseek_logs_used_web_search(
         provider, "DEEPSEEK_URL", f"http://127.0.0.1:{unused_tcp_port}/chat"
     )
     settings = AISettings(
-        provider="deepseek",
-        model="model-name",
-        api_key="test-key",
+        provider=ProviderConfig(
+            name="deepseek", model="model-name", api_key="test-key"
+        ),
         prompt_file=tmp_path / "prompt.txt",
         use_context=False,
         context_options=ContextOptions(),
