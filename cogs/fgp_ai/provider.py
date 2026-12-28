@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from dataclasses import dataclass
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Literal, TypedDict
 
@@ -22,9 +23,6 @@ _MAX_REPLY_BYTES = 1024 * 1024
 _MAX_TOKENS = 3300
 _JSON = TypeAdapter[JsonValue](JsonValue)
 _THINK = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
-_SEARCH_KINDS = frozenset(
-    {"search", "deep_search", "image_search", "deep_image_search"}
-)
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -55,43 +53,34 @@ class LLMMessage(TypedDict):
     content: str | list[TextPart | ImagePart]
 
 
-def decode_reply(raw: bytes) -> str:
-    """Extract usable text from the first provider choice."""
+@dataclass(frozen=True, slots=True)
+class Reply:
+    """Decoded first provider choice with its server-side search count."""
+
+    text: str
+    web_searches: int
+
+
+def decode_reply(raw: bytes) -> Reply:
+    """Extract answer text and server tool calls from the first choice."""
     data = _JSON.validate_json(raw)
     choices = data.get("choices") if isinstance(data, dict) else None
     first = choices[0] if isinstance(choices, list) and choices else None
     message = first.get("message") if isinstance(first, dict) else None
-    content = message.get("content") if isinstance(message, dict) else None
-    if isinstance(content, str):
-        cleaned = _THINK.sub("", content).strip()
-        if cleaned:
-            return cleaned
-    msg = "Model returned no usable text"
-    raise ValueError(msg)
-
-
-def count_web_searches(raw: bytes) -> int:
-    """Count server-side web search calls in a DeepSeek reply."""
-    data = _JSON.validate_json(raw)
-    choices = data.get("choices") if isinstance(data, dict) else None
-    first = choices[0] if isinstance(choices, list) and choices else None
-    message = first.get("message") if isinstance(first, dict) else None
-    if not isinstance(message, dict):
-        return 0
-    steps = message.get("server_tool_calls")
-    if not isinstance(steps, list):
-        return 0
+    fields = message if isinstance(message, dict) else {}
+    content = fields.get("content")
+    text = _THINK.sub("", content).strip() if isinstance(content, str) else ""
+    steps = fields.get("server_tool_calls")
     searches = 0
-    for step in steps:
-        if not isinstance(step, dict):
-            continue
-        calls = step.get("calls")
-        if not isinstance(calls, list):
-            continue
-        for call in calls:
-            if isinstance(call, dict) and call.get("kind") in _SEARCH_KINDS:
-                searches += 1
-    return searches
+    if isinstance(steps, list):
+        for step in steps:
+            calls = step.get("calls") if isinstance(step, dict) else None
+            if isinstance(calls, list):
+                searches += sum(isinstance(call, dict) for call in calls)
+    if not text:
+        msg = "Model returned no usable text"
+        raise ValueError(msg)
+    return Reply(text=text, web_searches=searches)
 
 
 class ChatClient:
@@ -100,6 +89,9 @@ class ChatClient:
     def __init__(self, settings: AISettings) -> None:
         """Bind provider settings for the lifetime of the extension."""
         self._settings: AISettings = settings
+        self._web_search_enabled: bool = (
+            settings.provider == "deepseek" and settings.web_search
+        )
         self._slots: asyncio.Semaphore = asyncio.Semaphore(2)
         self._session: aiohttp.ClientSession = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=900)
@@ -128,15 +120,13 @@ class ChatClient:
                 if len(body) > _MAX_REPLY_BYTES:
                     msg = "Model response exceeds size limit"
                     raise ValueError(msg)
-        raw = bytes(body)
-        answer = decode_reply(raw)
-        if self._settings.provider == "deepseek" and self._settings.web_search:
-            searches = count_web_searches(raw)
-            if searches:
-                _LOGGER.info("FGP AI: web_search used, searches=%d", searches)
+        reply = decode_reply(bytes(body))
+        if self._web_search_enabled:
+            if reply.web_searches:
+                _LOGGER.info("FGP AI: web_search used, searches=%d", reply.web_searches)
             else:
                 _LOGGER.info("FGP AI: web_search not used")
-        return answer
+        return reply.text
 
     def _request(
         self, messages: Sequence[LLMMessage]
@@ -150,7 +140,7 @@ class ChatClient:
             "stream": False,
         }
         if self._settings.provider == "deepseek":
-            if self._settings.web_search:
+            if self._web_search_enabled:
                 payload["tools"] = [{"type": "deepseek_web_search"}]
             payload.update(
                 model=self._settings.model,

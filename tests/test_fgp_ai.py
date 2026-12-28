@@ -21,7 +21,7 @@ from cogs.fgp_ai.cog import FGPAICog
 from cogs.fgp_ai.context import GuildHistory, recent_context
 from cogs.fgp_ai.memory import DialogueMemory
 from cogs.fgp_ai.prompt import DEFAULT_SYSTEM_PROMPT
-from cogs.fgp_ai.provider import ChatClient, LLMMessage, count_web_searches
+from cogs.fgp_ai.provider import ChatClient, LLMMessage, decode_reply
 from cogs.fgp_ai.runtime_context import RequestClock, build_runtime_context
 from cogs.fgp_ai.settings import AISettings, ContextOptions, Provider
 from cogs.fgp_ai.text import CHUNK_SOFT_LIMIT, split_for_discord
@@ -354,16 +354,18 @@ async def test_chat_completion_contract(
         await runner.cleanup()
 
 
-def test_web_search_calls_are_counted() -> None:
-    """DeepSeek server tool calls are classified as web searches."""
+def test_reply_decodes_text_and_search_count() -> None:
+    """A reply exposes its answer text and the count of server tool calls."""
     raw = (
         b'{"choices":[{"message":{"content":"answer","server_tool_calls":['
         b'{"calls":[{"kind":"search"},{"kind":"image_search"},{"kind":"read_link"}]}'
         b"]}}]}"
     )
-    assert count_web_searches(raw) == 2
+    reply = decode_reply(raw)
+    assert reply.text == "answer"
+    assert reply.web_searches == 3
     plain = b'{"choices":[{"message":{"content":"answer"}}]}'
-    assert count_web_searches(plain) == 0
+    assert decode_reply(plain).web_searches == 0
 
 
 async def test_deepseek_logs_used_web_search(
@@ -376,7 +378,18 @@ async def test_deepseek_logs_used_web_search(
     """A DeepSeek reply with server-side searches logs that web search was used."""
 
     async def reply(_request: web.Request) -> web.Response:
-        return web.json_response({"choices": [{"message": {"content": "answer"}}]})
+        return web.json_response(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "answer",
+                            "server_tool_calls": [{"calls": [{"kind": "search"}]}],
+                        }
+                    }
+                ]
+            }
+        )
 
     app = web.Application()
     _ = app.router.add_post("/chat", reply)
@@ -385,11 +398,6 @@ async def test_deepseek_logs_used_web_search(
     monkeypatch.setattr(
         provider, "DEEPSEEK_URL", f"http://127.0.0.1:{unused_tcp_port}/chat"
     )
-
-    def fake_count(_raw: bytes) -> int:
-        return 1
-
-    monkeypatch.setattr(provider, "count_web_searches", fake_count)
     settings = AISettings(
         provider="deepseek",
         model="model-name",
