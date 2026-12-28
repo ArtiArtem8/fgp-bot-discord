@@ -35,8 +35,8 @@ Enable the optional extension with `FGP_LOCAL_EXTENSIONS=cogs.fgp_ai` (add it to
 the comma-separated list if needed). The bot needs Discord's Message Content
 intent.
 
-- `RESHALO_LLM_PROVIDER=deepseek` uses `DEEPSEEK_API_KEY` and optionally
-  `DEEPSEEK_MODEL` (default `deepseek-flash`). `RESHALO_LLM_PROVIDER=kobold`
+- `FGP_AI_LLM_PROVIDER=deepseek` uses `DEEPSEEK_API_KEY` and optionally
+  `DEEPSEEK_MODEL` (default `deepseek-flash`). `FGP_AI_LLM_PROVIDER=kobold`
   connects to KoboldCpp at `http://127.0.0.1:5001`.
 - Edit `data/fgp_ai_prompt.txt` as UTF-8 text up to 16 KiB. Set
   `FGP_AI_PROMPT_FILE` to use a different path, resolved relative to the project
@@ -49,16 +49,16 @@ intent.
   request. When vision is enabled, the current and replied-to images can still
   be included. `ФГП память`, `ФГП забудь 2, 5` and `ФГП забудь контекст` manage
   the existing channel dialogue.
-- The extension reuses `data/reshalo_memory.json`. Set
-  `RESHALO_SAVE_MEMORY_BY_DEFAULT=true` to save new exchanges on disk. Existing
-  `RESHALO_*_CONTEXT` and `RESHALO_VISION_ENABLED` settings still apply. Guild-wide
+- The extension reuses `data/fgp_ai_memory.json`. Set
+  `FGP_AI_SAVE_MEMORY_BY_DEFAULT=true` to save new exchanges on disk. Existing
+  `FGP_AI_*_CONTEXT` and `FGP_AI_VISION_ENABLED` settings still apply. Guild-wide
   context is off by default. Enabled sources are sent to the chosen provider.
 - Every request appends harness-style `<system-reminder>` blocks: the sampled
   ISO-8601 time in the configured zone, weekday, server/channel/thread and
   message author, plus the Discord link rule (at most 1-2 masked links).
   `FGP_AI_TIMEZONE` selects an IANA zone such as `Asia/Krasnoyarsk`; with an
   unknown zone name the bot keeps the host's local time.
-- With `RESHALO_LLM_PROVIDER=deepseek`, DeepSeek's server-side
+- With `FGP_AI_LLM_PROVIDER=deepseek`, DeepSeek's server-side
   `deepseek_web_search` tool is enabled by default: the service searches the
   web and answers with citations (with thinking disabled). The bot does not
   scrape search pages itself. Set `FGP_AI_WEB_SEARCH=false` to disable it. The

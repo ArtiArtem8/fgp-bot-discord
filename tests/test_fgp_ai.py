@@ -79,13 +79,13 @@ async def ai_fixture(
     """Load the normal extension entry point with local settings and test storage."""
     monkeypatch.setattr(extension, "DATA_DIR", tmp_path)
     monkeypatch.setenv("FGP_AI_PROMPT_FILE", str(tmp_path / "prompt.txt"))
-    monkeypatch.setenv("RESHALO_LLM_PROVIDER", "kobold")
-    monkeypatch.setenv("RESHALO_CONTEXT_BY_DEFAULT", "true")
-    monkeypatch.setenv("RESHALO_DIALOGUE_CONTEXT", "true")
-    monkeypatch.setenv("RESHALO_CHANNEL_CONTEXT", "false")
-    monkeypatch.setenv("RESHALO_GUILD_CONTEXT", "false")
-    monkeypatch.setenv("RESHALO_VISION_ENABLED", "true")
-    monkeypatch.setenv("RESHALO_SAVE_MEMORY_BY_DEFAULT", "true")
+    monkeypatch.setenv("FGP_AI_LLM_PROVIDER", "kobold")
+    monkeypatch.setenv("FGP_AI_CONTEXT_BY_DEFAULT", "true")
+    monkeypatch.setenv("FGP_AI_DIALOGUE_CONTEXT", "true")
+    monkeypatch.setenv("FGP_AI_CHANNEL_CONTEXT", "false")
+    monkeypatch.setenv("FGP_AI_GUILD_CONTEXT", "false")
+    monkeypatch.setenv("FGP_AI_VISION_ENABLED", "true")
+    monkeypatch.setenv("FGP_AI_SAVE_MEMORY_BY_DEFAULT", "true")
     monkeypatch.setenv("FGP_AI_WEB_SEARCH", "false")
     bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
     try:
@@ -99,10 +99,10 @@ async def ai_fixture(
 
 def test_invalid_provider_configuration(*, monkeypatch: pytest.MonkeyPatch) -> None:
     """An unknown provider or missing key fails at startup."""
-    monkeypatch.setenv("RESHALO_LLM_PROVIDER", "unknown")
-    with pytest.raises(ValueError, match="RESHALO_LLM_PROVIDER"):
+    monkeypatch.setenv("FGP_AI_LLM_PROVIDER", "unknown")
+    with pytest.raises(ValueError, match="FGP_AI_LLM_PROVIDER"):
         _ = AISettings.from_env()
-    monkeypatch.setenv("RESHALO_LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("FGP_AI_LLM_PROVIDER", "deepseek")
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     with pytest.raises(ValueError, match="DEEPSEEK_API_KEY"):
         _ = AISettings.from_env()
@@ -171,7 +171,7 @@ async def test_text_commands_manage_persisted_dialogue(
     text = reply.texts[-1]
     assert "2" in text
     assert "9" in text
-    memory = DialogueMemory(tmp_path / "reshalo_memory.json")
+    memory = DialogueMemory(tmp_path / "fgp_ai_memory.json")
     await memory.load()
     assert memory.turns(17) == ({"role": "user", "content": "tester: вопрос"},)
     await ai.on_message(_message("ФГП забудь контекст", reply))
@@ -214,7 +214,7 @@ async def test_context_panel_only_changes_its_author_settings(
 
 async def test_corrupt_memory_is_preserved(*, tmp_path: Path) -> None:
     """A bad snapshot cannot be silently replaced by an empty history."""
-    path = tmp_path / "reshalo_memory.json"
+    path = tmp_path / "fgp_ai_memory.json"
     _ = path.write_bytes(b'{"17": [')
     memory = DialogueMemory(path)
     await memory.load()
@@ -237,7 +237,7 @@ async def test_provider_failure_does_not_expose_details_or_save_exchange(
     await ai.on_message(_message("ФГП вопрос", replies))
     assert len(replies.texts) == 1
     assert "private provider details" not in replies.texts[0]
-    assert not (tmp_path / "reshalo_memory.json").exists()
+    assert not (tmp_path / "fgp_ai_memory.json").exists()
 
 
 async def test_vision_includes_current_and_reply_images_only() -> None:
@@ -485,7 +485,7 @@ def test_builtin_web_search_defaults_to_deepseek(
     *, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """DeepSeek enables its server-side web search by default; env can turn it off."""
-    monkeypatch.setenv("RESHALO_LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("FGP_AI_LLM_PROVIDER", "deepseek")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
     monkeypatch.setenv("FGP_AI_PROMPT_FILE", "prompt.txt")
     monkeypatch.delenv("FGP_AI_WEB_SEARCH", raising=False)
@@ -495,6 +495,6 @@ def test_builtin_web_search_defaults_to_deepseek(
     assert not AISettings.from_env().web_search
     monkeypatch.setenv("FGP_AI_TIMEZONE", "Asia/Krasnoyarsk")
     assert AISettings.from_env().timezone == "Asia/Krasnoyarsk"
-    monkeypatch.setenv("RESHALO_LLM_PROVIDER", "kobold")
+    monkeypatch.setenv("FGP_AI_LLM_PROVIDER", "kobold")
     monkeypatch.delenv("FGP_AI_WEB_SEARCH", raising=False)
     assert not AISettings.from_env().web_search

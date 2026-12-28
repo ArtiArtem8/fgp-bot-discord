@@ -30,10 +30,10 @@ class ContextOptions:
     def from_env(cls, *, context_default: bool) -> Self:
         """Read per-source defaults and fall back to the global context switch."""
         return cls(
-            dialogue=_env_bool("RESHALO_DIALOGUE_CONTEXT", default=context_default),
-            channel=_env_bool("RESHALO_CHANNEL_CONTEXT", default=context_default),
-            guild=_env_bool("RESHALO_GUILD_CONTEXT"),
-            vision=_env_bool("RESHALO_VISION_ENABLED", default=True),
+            dialogue=_env_bool("FGP_AI_DIALOGUE_CONTEXT", default=context_default),
+            channel=_env_bool("FGP_AI_CHANNEL_CONTEXT", default=context_default),
+            guild=_env_bool("FGP_AI_GUILD_CONTEXT"),
+            vision=_env_bool("FGP_AI_VISION_ENABLED", default=True),
         )
 
 
@@ -54,12 +54,12 @@ class AISettings:
     @classmethod
     def from_env(cls) -> Self:
         """Validate provider configuration before the cog starts listening."""
-        provider = os.getenv("RESHALO_LLM_PROVIDER", "deepseek").strip().lower()
+        provider = os.getenv("FGP_AI_LLM_PROVIDER", "deepseek").strip().lower()
         match provider:
             case "deepseek" | "kobold":
                 pass
             case _:
-                msg = "RESHALO_LLM_PROVIDER must be deepseek or kobold"
+                msg = "FGP_AI_LLM_PROVIDER must be deepseek or kobold"
                 raise ValueError(msg)
         api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
         model = os.getenv("DEEPSEEK_MODEL", "deepseek-flash").strip()
@@ -77,7 +77,7 @@ class AISettings:
             if configured_path
             else DATA_DIR / "fgp_ai_prompt.txt"
         )
-        use_context = _env_bool("RESHALO_CONTEXT_BY_DEFAULT", default=True)
+        use_context = _env_bool("FGP_AI_CONTEXT_BY_DEFAULT", default=True)
         timezone = os.getenv("FGP_AI_TIMEZONE", "").strip() or None
         return cls(
             provider=provider,
@@ -86,7 +86,7 @@ class AISettings:
             prompt_file=prompt_file,
             use_context=use_context,
             context_options=ContextOptions.from_env(context_default=use_context),
-            save_memory=_env_bool("RESHALO_SAVE_MEMORY_BY_DEFAULT"),
+            save_memory=_env_bool("FGP_AI_SAVE_MEMORY_BY_DEFAULT"),
             web_search=_env_bool("FGP_AI_WEB_SEARCH", default=provider == "deepseek"),
             timezone=timezone,
         )
