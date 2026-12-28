@@ -21,7 +21,7 @@ from cogs.fgp_ai.context import GuildHistory, recent_context
 from cogs.fgp_ai.memory import DialogueMemory
 from cogs.fgp_ai.prompt import DEFAULT_SYSTEM_PROMPT
 from cogs.fgp_ai.provider import ChatClient, LLMMessage
-from cogs.fgp_ai.runtime_context import build_runtime_context
+from cogs.fgp_ai.runtime_context import RequestClock, build_runtime_context
 from cogs.fgp_ai.settings import AISettings, ContextOptions, Provider
 from cogs.fgp_ai.text import CHUNK_SOFT_LIMIT, split_for_discord
 from cogs.fgp_ai.views import ContextSettingsView, ContextToggleButton
@@ -130,7 +130,7 @@ async def test_next_discord_request_uses_edited_prompt(
     await ai.on_message(_message("ФГП первый вопрос", reply))
     first = _system_text(requests[-1])
     assert first.startswith(DEFAULT_SYSTEM_PROMPT)
-    assert "Сейчас:" in first
+    assert "Time sampled while preparing this request:" in first
     _ = prompt.write_text("custom prompt", encoding="utf-8-sig")
     await ai.on_message(_message("ФГП следующий вопрос", reply))
     assert requests[-1][0]["role"] == "system"
@@ -456,8 +456,9 @@ def test_long_replies_split_at_sentence_boundaries() -> None:
 
 
 def test_runtime_context_states_time_and_place() -> None:
-    """The system prompt receives the request time, zone and Discord location."""
+    """The system prompt receives harness-style time and session reminders."""
     now = datetime(2026, 12, 28, 18, 34, 16, tzinfo=timezone(timedelta(hours=7)))
+    clock = RequestClock(zone=timezone(timedelta(hours=7)), label="Asia/Krasnoyarsk")
     message = double(
         discord.Message,
         guild=double(discord.Guild, id=10, name="test"),
@@ -465,17 +466,19 @@ def test_runtime_context_states_time_and_place() -> None:
         author=double(discord.User, id=7, display_name="tester"),
         created_at=datetime(2026, 12, 28, 11, 30, 0, tzinfo=UTC),
     )
-    text = build_runtime_context(message, now=now)
-    assert "28 декабря 2026" in text
-    assert "18:34:16" in text
-    assert "UTC+07:00" in text
-    assert "понедельник" in text
-    assert "18:30:00" in text
-    assert "сервер «test»" in text
-    assert "канал #general" in text
-    assert "Автор сообщения: tester" in text
-    assert "Ссылки давай редко" in text
-    assert "[короткая подпись](https://...)" in text
+    text = build_runtime_context(message, clock=clock, now=now)
+    assert "<system-reminder>" in text
+    assert "Time sampled while preparing this request:" in text
+    assert "2026-12-28T18:34:16+07:00[Asia/Krasnoyarsk]" in text
+    assert "Request time zone: Asia/Krasnoyarsk" in text
+    assert "Current date: 2026-12-28" in text
+    assert "Day of week: Monday" in text
+    assert "Server: test" in text
+    assert "Channel: #general" in text
+    assert "Message author: tester" in text
+    assert "Message sent: 2026-12-28T18:30:00+07:00[Asia/Krasnoyarsk]" in text
+    assert "at most 1-2" in text
+    assert "[label](https://example.com)" in text
 
 
 def test_builtin_web_search_defaults_to_deepseek(
