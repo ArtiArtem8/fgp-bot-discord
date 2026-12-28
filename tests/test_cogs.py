@@ -394,7 +394,7 @@ async def test_prefix_does_not_suggest_message_menu() -> None:
         )
         await PrefixBlockerCog(bot).on_message(message)
         reply.assert_awaited_once_with(
-            "Префиксы убраны; воспользуйтесь слэш-командами.",
+            "Prefixes are disabled; use slash commands.",
             mention_author=False,
             delete_after=30,
         )
@@ -436,9 +436,9 @@ async def test_prefix_suggestion_matching(
         reply=reply,
     )
     await PrefixBlockerCog(bot).on_message(message)
-    response = "Префиксы убраны; воспользуйтесь слэш-командами."
+    response = "Prefixes are disabled; use slash commands."
     if expected is not None:
-        response += f" (возможно вы имели в виду `/{expected}`)"
+        response += f" (did you mean `/{expected}`?)"
     reply.assert_awaited_once_with(response, mention_author=False, delete_after=30)
 
 

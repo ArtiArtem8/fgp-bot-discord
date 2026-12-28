@@ -22,7 +22,7 @@ NO_MENTIONS = discord.AllowedMentions.none()
 _PRIVATE_DEFER = "fgp_private_defer"
 _EXPIRED_MARKER = "fgp_expired_token"
 _EXPIRY_NOTICE_SECONDS = 20
-_EXPIRY_NOTICE = "Статус истекает. Файл готовится."
+_EXPIRY_NOTICE = "The private status expires soon. Preparing the file."
 _UNKNOWN_TOKEN_CODES = {10015, 10062, 50027}
 _GUILD_MEDIA_CHANNELS = (
     discord.TextChannel,

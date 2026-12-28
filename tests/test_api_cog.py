@@ -196,7 +196,10 @@ async def test_pending_download_warns_in_the_private_status(
     notice_seen = asyncio.Event()
 
     async def see_status(**fields: object) -> None:
-        if fields.get("content") == "Статус истекает. Файл готовится.":
+        if (
+            fields.get("content")
+            == "The private status expires soon. Preparing the file."
+        ):
             notice_seen.set()
 
     async def download(_url: str) -> bytes:

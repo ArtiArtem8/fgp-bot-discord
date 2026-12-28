@@ -72,9 +72,9 @@ class PrefixBlockerCog(commands.Cog):
             if best_match is not None:
                 suggestion = best_match[0]
 
-        response = "Префиксы убраны; воспользуйтесь слэш-командами."
+        response = "Prefixes are disabled; use slash commands."
         if suggestion is not None and suggestion != "":
-            response += f" (возможно вы имели в виду `/{suggestion}`)"
+            response += f" (did you mean `/{suggestion}`?)"
 
         try:
             _ = await message.reply(response, mention_author=False, delete_after=30)
