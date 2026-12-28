@@ -1,6 +1,7 @@
 """API queue, validation and lifecycle tests without network access."""
 
 import asyncio
+import gc
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -462,18 +463,183 @@ async def test_shutdown_settles_active_and_queued_requests(
             _ = await api.get_tags()
 
 
-async def test_deadline_and_late_response(
+async def test_transport_failure_during_worker_cancellation_is_retrieved(
+    *, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closing the worker while the HTTP context fails leaves no orphan exception."""
+
+    async def run_interrupted_request() -> None:
+        api = MediaAPIClient(
+            APIConfig("name", "key", "tests", "https://api.example.invalid")
+        )
+        transport = Transport()
+
+        @asynccontextmanager
+        async def fail_during_exit(
+            *, url: str, params: Mapping[str, str | int], headers: dict[str, str]
+        ) -> AsyncGenerator[aiohttp.ClientResponse]:
+            async with transport.get(
+                url=url, params=params, headers=headers
+            ) as response:
+                yield response
+                for worker in api.workers:
+                    _ = worker.cancel()
+                msg = "HTTP response cleanup failed"
+                raise ConnectionResetError(msg)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(api.session, "get", fail_during_exit)
+            try:
+                async with asyncio.timeout(2):
+                    with pytest.raises(asyncio.CancelledError):
+                        _ = await api.get_content()
+            finally:
+                await api.close()
+
+    loop = asyncio.get_running_loop()
+    handler = loop.get_exception_handler()
+    unhandled: list[object] = []
+
+    def capture(_loop: asyncio.AbstractEventLoop, context: dict[str, object]) -> None:
+        if context.get("message") == "Task exception was never retrieved":
+            unhandled.append(context.get("exception"))
+
+    loop.set_exception_handler(capture)
+    try:
+        await run_interrupted_request()
+        _ = gc.collect()
+        assert not unhandled
+    finally:
+        loop.set_exception_handler(handler)
+
+
+@pytest.mark.parametrize("phase", ["headers", "body"])
+async def test_cancelled_http_releases_the_worker(
+    *,
+    client: tuple[MediaAPIClient, Transport],
+    phase: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled HTTP request closes even when the server sends nothing further."""
+    api, transport = client
+    transport.wait_for_release = phase == "headers"
+    reading_body = asyncio.Event()
+    read_chunks = Transport.chunks
+
+    async def stalled_chunks(
+        instance: Transport, chunk_size: int
+    ) -> AsyncGenerator[bytes]:
+        reading_body.set()
+        _ = await instance.release.wait()
+        async for chunk in read_chunks(instance, chunk_size):
+            yield chunk
+
+    if phase == "body":
+        monkeypatch.setattr(Transport, "chunks", stalled_chunks)
+    started = transport.entered if phase == "headers" else reading_body
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        request = tasks.create_task(api.get_content())
+        _ = await started.wait()
+        _ = request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            _ = await request
+        await api.queue.join()
+        transport.release.set()
+        assert await api.get_content() == []
+    assert len(transport.requests) == 2
+
+
+async def test_deadline_releases_http_request(
     *, client: tuple[MediaAPIClient, Transport]
 ) -> None:
-    """A caller deadline does not kill the worker when a late response arrives."""
+    """A caller deadline frees the worker without a response from the server."""
     api, transport = client
     transport.wait_for_release = True
     with pytest.raises(TimeoutError):
         _ = await api.get_content()
-    transport.release.set()
     async with asyncio.timeout(2):
         await api.queue.join()
+    transport.wait_for_release = False
     assert await api.get_content() == []
+
+
+async def test_download_can_outlast_metadata_deadline(
+    *, client: tuple[MediaAPIClient, Transport]
+) -> None:
+    """Downloading bytes can continue after a simultaneous search times out."""
+    api, transport = client
+    transport.content_type = "application/octet-stream"
+    transport.body = b"original media"
+    transport.wait_for_release = True
+
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        download = tasks.create_task(api.download_file("https://cdn.invalid/file.png"))
+        _ = await transport.entered.wait()
+        with pytest.raises(TimeoutError):
+            _ = await api.get_content()
+        assert not download.done()
+        transport.release.set()
+        assert await download == b"original media"
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+async def test_post_search_retries_a_connection_reset_once(
+    *,
+    client: tuple[MediaAPIClient, Transport],
+    monkeypatch: pytest.MonkeyPatch,
+    recovers: bool,
+) -> None:
+    """A transient search failure can recover with one additional attempt."""
+    api, transport = client
+    attempts = 0
+
+    @asynccontextmanager
+    async def reset_once(
+        *, url: str, params: Mapping[str, str | int], headers: dict[str, str]
+    ) -> AsyncGenerator[aiohttp.ClientResponse]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1 or not recovers:
+            msg = "connection reset"
+            raise ConnectionResetError(msg)
+        async with transport.get(url=url, params=params, headers=headers) as response:
+            yield response
+
+    monkeypatch.setattr(api.session, "get", reset_once)
+    if recovers:
+        assert await api.get_content() == []
+    else:
+        with pytest.raises(aiohttp.ClientConnectionError):
+            _ = await api.get_content()
+    assert attempts == 2
+
+
+async def test_transport_timeout_keeps_its_type_in_diagnostics(
+    *,
+    client: tuple[MediaAPIClient, Transport],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Report an HTTP timeout under the operation that timed out."""
+    api, transport = client
+
+    @asynccontextmanager
+    async def time_out(
+        *, url: str, params: Mapping[str, str | int], headers: dict[str, str]
+    ) -> AsyncGenerator[aiohttp.ClientResponse]:
+        async with asyncio.timeout(0):
+            _ = await asyncio.Event().wait()
+        async with transport.get(url=url, params=params, headers=headers) as response:
+            yield response
+
+    monkeypatch.setattr(api.session, "get", time_out)
+    with pytest.raises(TimeoutError):
+        _ = await api.get_content(
+            content_params=ContentParams(tags=["synthetic-private-tag"])
+        )
+    assert "Media post search failed (TimeoutError" in caplog.text
+    assert "caused by CancelledError" in caplog.text
+    assert "synthetic-private-tag" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -503,7 +669,13 @@ def test_content_filters_do_not_mutate_input(*, tags: Sequence[str]) -> None:
 
 
 @pytest.mark.parametrize(
-    "values", [{"max_workers": 0}, {"request_timeout": -1}, {"max_requests": 0}]
+    "values",
+    [
+        {"max_workers": 0},
+        {"request_timeout": -1},
+        {"max_requests": 0},
+        {"download_timeout": 0},
+    ],
 )
 def test_configuration_rejects_invalid_limits(*, values: dict[str, int]) -> None:
     """Zero workers or unbounded timeouts must fail before creating tasks."""
@@ -516,6 +688,7 @@ def test_configuration_rejects_invalid_limits(*, values: dict[str, int]) -> None
             max_workers=values.get("max_workers", 2),
             max_requests=values.get("max_requests", 2),
             request_timeout=values.get("request_timeout", 10),
+            download_timeout=values.get("download_timeout", 120),
             max_response_bytes=values.get("max_response_bytes", 1024),
         )
 
@@ -536,9 +709,11 @@ def test_configuration_from_environment(*, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv("MEDIA_BASE_URL", "https://example.invalid/")
     monkeypatch.setenv("MEDIA_MAX_WORKERS", "bad")
     monkeypatch.setenv("MEDIA_REQUEST_TIMEOUT", "4")
+    monkeypatch.setenv("MEDIA_DOWNLOAD_TIMEOUT", "180")
     config = APIConfig.from_env()
     assert config.base_url == "https://example.invalid"
     assert config.max_workers == 2
     assert config.request_timeout == 4
+    assert config.download_timeout == 180
     with pytest.raises(ValueError, match="HTTPS"):
         _ = APIConfig("n", "k", "tests", "http://example.invalid")
