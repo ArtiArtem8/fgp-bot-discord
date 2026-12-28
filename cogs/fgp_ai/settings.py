@@ -38,6 +38,7 @@ class ContextOptions:
 
 
 @dataclass(frozen=True, slots=True)
+# pylint: disable-next=too-many-instance-attributes
 class AISettings:
     """Settings read once when Discord loads the extension."""
 

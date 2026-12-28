@@ -61,26 +61,31 @@ class Reply:
     web_searches: int
 
 
+def _server_search_count(fields: dict[str, JsonValue]) -> int:
+    steps = fields.get("server_tool_calls")
+    if not isinstance(steps, list):
+        return 0
+    searches = 0
+    for step in steps:
+        calls = step.get("calls") if isinstance(step, dict) else None
+        if isinstance(calls, list):
+            searches += sum(isinstance(call, dict) for call in calls)
+    return searches
+
+
 def decode_reply(raw: bytes) -> Reply:
     """Extract answer text and server tool calls from the first choice."""
     data = _JSON.validate_json(raw)
     choices = data.get("choices") if isinstance(data, dict) else None
     first = choices[0] if isinstance(choices, list) and choices else None
     message = first.get("message") if isinstance(first, dict) else None
-    fields = message if isinstance(message, dict) else {}
+    fields: dict[str, JsonValue] = message if isinstance(message, dict) else {}
     content = fields.get("content")
     text = _THINK.sub("", content).strip() if isinstance(content, str) else ""
-    steps = fields.get("server_tool_calls")
-    searches = 0
-    if isinstance(steps, list):
-        for step in steps:
-            calls = step.get("calls") if isinstance(step, dict) else None
-            if isinstance(calls, list):
-                searches += sum(isinstance(call, dict) for call in calls)
     if not text:
         msg = "Model returned no usable text"
         raise ValueError(msg)
-    return Reply(text=text, web_searches=searches)
+    return Reply(text=text, web_searches=_server_search_count(fields))
 
 
 class ChatClient:

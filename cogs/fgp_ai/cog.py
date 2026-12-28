@@ -46,6 +46,7 @@ async def _send_reply(message: discord.Message, text: str) -> None:
         previous = await _reply(previous, chunk)
 
 
+# pylint: disable-next=too-many-instance-attributes
 class FGPAICog(commands.Cog):
     """Handle the existing FGP text commands and fill model context."""
 
